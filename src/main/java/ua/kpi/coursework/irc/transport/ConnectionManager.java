@@ -6,12 +6,16 @@ import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 
 public final class ConnectionManager {
     private static final ConnectionManager INSTANCE = new ConnectionManager();
 
     private Socket socket;
     private BufferedReader reader;
+    private final Set<String> channels = new LinkedHashSet<>();
 
     private ConnectionManager() {
     }
@@ -20,11 +24,12 @@ public final class ConnectionManager {
         return INSTANCE;
     }
 
-    public void connect(String host, int port) throws IOException {
+    public synchronized void connect(String host, int port) throws IOException {
         if (isConnected()) {
             throw new IllegalStateException("З'єднання вже відкрите");
         }
 
+        channels.clear();
         Socket newSocket = new Socket();
         try {
             newSocket.connect(new InetSocketAddress(host, port), 3000);
@@ -63,9 +68,22 @@ public final class ConnectionManager {
         return socket != null && socket.isConnected() && !socket.isClosed();
     }
 
-    public void disconnect() throws IOException {
+    public synchronized void addChannel(String channel) {
+        channels.add(channel);
+    }
+
+    public synchronized void removeChannel(String channel) {
+        channels.remove(channel);
+    }
+
+    public synchronized List<String> getChannels() {
+        return List.copyOf(channels);
+    }
+
+    public synchronized void disconnect() throws IOException {
         if (socket == null) {
             reader = null;
+            channels.clear();
             return;
         }
 
@@ -74,6 +92,7 @@ public final class ConnectionManager {
         } finally {
             socket = null;
             reader = null;
+            channels.clear();
         }
     }
 }
