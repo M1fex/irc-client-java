@@ -1,5 +1,7 @@
 package ua.kpi.coursework.irc.client;
 
+import java.io.IOException;
+
 import ua.kpi.coursework.irc.ui.MessageOutput;
 
 public class ConsoleCommandHandler {
@@ -21,6 +23,7 @@ public class ConsoleCommandHandler {
                 output.writeLine("/help - список команд");
                 output.writeLine("/server <хост> <порт> - зміна параметрів сервера");
                 output.writeLine("/nick <нік> - зміна псевдоніма");
+                output.writeLine("/connect - підключення до сервера");
                 output.writeLine("/quit - вихід із системи");
                 return true;
             }
@@ -53,6 +56,18 @@ public class ConsoleCommandHandler {
             case "/quit" -> {
                 output.writeLine("Роботу завершено.");
                 return false;
+            }
+            case "/connect" -> {
+                try {
+                    client.connect();
+                    client.startReading(output);
+                    output.writeLine("TCP-з’єднання встановлено.");
+                } catch (IllegalStateException e) {
+                    output.writeLine("З’єднання вже відкрите.");
+                } catch (IOException e) {
+                    output.writeLine("Не вдалося підключитися до сервера.");
+                }
+                return true;
             }
             default -> {
                 output.writeLine("Невідома команда.");
