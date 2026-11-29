@@ -24,6 +24,10 @@ public class ConsoleCommandHandler {
                 output.writeLine("/server <хост> <порт> - зміна параметрів сервера");
                 output.writeLine("/nick <нік> - зміна псевдоніма");
                 output.writeLine("/connect - підключення до сервера");
+                output.writeLine("/join <канал> - приєднання до каналу");
+                output.writeLine("/part <канал> - вихід із каналу");
+                output.writeLine("/channels - список каналів");
+                output.writeLine("/msg <канал> <текст> - надсилання повідомлення до каналу");
                 output.writeLine("/quit - вихід із системи");
                 return true;
             }
@@ -46,10 +50,75 @@ public class ConsoleCommandHandler {
             }
             case "/nick" -> {
                 try {
-                    client.setNickname(arguments);
-                    output.writeLine("Нік оновлено.");
+                    if (client.isRegistered()) {
+                        client.requestNicknameChange(arguments);
+                        output.writeLine("Запит на зміну ніку надіслано.");
+                    } else {
+                        client.setNickname(arguments);
+                        output.writeLine("Нік оновлено.");
+                    }
                 } catch (IllegalArgumentException e) {
                     output.writeLine("Некоректний нік. Використання: /nick <нік без пробілів>.");
+                } catch (IllegalStateException e) {
+                    output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
+                } catch (IOException e) {
+                    output.writeLine("Не вдалося надіслати запит на зміну ніку.");
+                }
+                return true;
+            }
+            case "/join" -> {
+                try {
+                    client.joinChannel(arguments.strip());
+                    output.writeLine("Запит на приєднання до #coursework надіслано.");
+                } catch (IllegalArgumentException e) {
+                    output.writeLine("Використання: /join #coursework");
+                } catch (IllegalStateException e) {
+                    output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
+                } catch (IOException e) {
+                    output.writeLine("Не вдалося надіслати запит на приєднання.");
+                }
+                return true;
+            }
+            case "/part" -> {
+                try {
+                    client.partChannel(arguments.strip());
+                    output.writeLine("Запит на вихід із #coursework надіслано.");
+                } catch (IllegalArgumentException e) {
+                    output.writeLine("Використання: /part #coursework");
+                } catch (IllegalStateException e) {
+                    output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
+                } catch (IOException e) {
+                    output.writeLine("Не вдалося надіслати запит на вихід.");
+                }
+                return true;
+            }
+            case "/channels" -> {
+                var channels = client.getChannels();
+                if (channels.isEmpty()) {
+                    output.writeLine("Ви не приєднані до жодного каналу.");
+                } else {
+                    output.writeLine("Приєднані канали: " + String.join(", ", channels));
+                }
+                return true;
+            }
+            case "/msg" -> {
+                String[] messageArguments = arguments.strip().split("\\s+", 2);
+                if (messageArguments.length != 2 || messageArguments[1].isBlank()) {
+                    output.writeLine("Використання: /msg <канал> <текст>");
+                    return true;
+                }
+
+                String channel = messageArguments[0];
+                String text = messageArguments[1];
+                try {
+                    client.sendChannelMessage(channel, text);
+                    output.writeLine("Повідомлення до " + channel + " надіслано.");
+                } catch (IllegalArgumentException e) {
+                    output.writeLine("Використання: /msg <канал> <текст>");
+                } catch (IllegalStateException e) {
+                    output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
+                } catch (IOException e) {
+                    output.writeLine("Не вдалося надіслати повідомлення.");
                 }
                 return true;
             }
