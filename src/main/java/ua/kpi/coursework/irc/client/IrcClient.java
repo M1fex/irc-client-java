@@ -2,6 +2,10 @@ package ua.kpi.coursework.irc.client;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import ua.kpi.coursework.irc.protocol.IrcMessage;
 import ua.kpi.coursework.irc.protocol.IrcMessageBuilder;
@@ -10,11 +14,30 @@ import ua.kpi.coursework.irc.transport.ConnectionManager;
 import ua.kpi.coursework.irc.ui.MessageOutput;
 
 public class IrcClient {
+    private final long infoTimeoutMillis;
+
     private volatile Settings settings = Settings.defaults();
     private volatile boolean registered;
     private volatile String registeredNickname;
     private volatile MessageOutput output;
     private Thread readerThread;
+
+    private final Object infoLock = new Object();
+    private ChannelInfoRequest activeInfoRequest;
+    private ScheduledFuture<?> activeInfoTimeout;
+    private final ScheduledExecutorService infoScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "irc-info-timeout");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    public IrcClient() {
+        this(3000L);
+    }
+
+    IrcClient(long infoTimeoutMillis) {
+        this.infoTimeoutMillis = infoTimeoutMillis;
+    }
 
     public void setServer(String host, int port) {
         settings = new Settings(host, port, settings.nickname());
@@ -64,6 +87,28 @@ public class IrcClient {
         }
     }
 
+    public void disconnect() throws IOException {
+        Thread currentReader;
+        synchronized (this) {
+            currentReader = readerThread;
+        }
+
+        try {
+            ConnectionManager.getInstance().disconnect();
+        } finally {
+            clearActiveInfoRequest(null);
+            registered = false;
+            registeredNickname = null;
+            if (currentReader != null && currentReader != Thread.currentThread()) {
+                try {
+                    currentReader.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
     public boolean isRegistered() {
         return registered;
     }
@@ -98,6 +143,54 @@ public class IrcClient {
 
     public List<String> getChannels() {
         return ConnectionManager.getInstance().getChannels();
+    }
+
+    public void getChannelInfo(String channel) throws IOException {
+        validateChannelName(channel);
+        if (!isRegistered()) {
+            throw new IllegalStateException("IRC-реєстрацію ще не підтверджено.");
+        }
+
+        ChannelInfoRequest request;
+        synchronized (infoLock) {
+            if (activeInfoRequest != null) {
+                throw new IllegalStateException("Запит інформації про канал уже виконується.");
+            }
+
+            request = new ChannelInfoRequest(channel);
+            activeInfoRequest = request;
+            activeInfoTimeout = infoScheduler.schedule(
+                    () -> handleInfoTimeout(request),
+                    infoTimeoutMillis,
+                    TimeUnit.MILLISECONDS);
+        }
+
+        try {
+            ConnectionManager connectionManager = ConnectionManager.getInstance();
+            connectionManager.send(new IrcMessageBuilder("TOPIC").parameter(channel).build());
+            connectionManager.send(new IrcMessageBuilder("NAMES").parameter(channel).build());
+            connectionManager.send(new IrcMessageBuilder("LIST").parameter(channel).build());
+        } catch (IOException e) {
+            clearActiveInfoRequest(request);
+            throw e;
+        }
+    }
+
+    private void clearActiveInfoRequest(ChannelInfoRequest expected) {
+        synchronized (infoLock) {
+            if (expected != null && activeInfoRequest != expected) {
+                return;
+            }
+            clearActiveInfoRequestLocked();
+        }
+    }
+
+    private void clearActiveInfoRequestLocked() {
+        if (activeInfoTimeout != null) {
+            activeInfoTimeout.cancel(false);
+        }
+        activeInfoTimeout = null;
+        activeInfoRequest = null;
     }
 
     public void sendChannelMessage(String channel, String text) throws IOException {
@@ -156,6 +249,7 @@ public class IrcClient {
         }
 
         IrcMessage message = IrcMessage.parse(line);
+        handleChannelInfoReply(message);
         if (message.command().equals("PING")) {
             if (message.params().isEmpty()) {
                 return;
@@ -234,6 +328,81 @@ public class IrcClient {
         }
     }
 
+    private void handleChannelInfoReply(IrcMessage message) {
+        String summaryToPrint = null;
+
+        synchronized (infoLock) {
+            if (activeInfoRequest == null) {
+                return;
+            }
+
+            List<String> params = message.params();
+            switch (message.command()) {
+                case "331" -> {
+                    if (params.size() >= 2 && activeInfoRequest.matchesChannel(params.get(1))) {
+                        activeInfoRequest.setNoTopic();
+                    }
+                }
+                case "332" -> {
+                    if (params.size() >= 3 && activeInfoRequest.matchesChannel(params.get(1))) {
+                        activeInfoRequest.setTopic(params.get(2));
+                    }
+                }
+                case "353" -> {
+                    if (params.size() >= 4 && activeInfoRequest.matchesChannel(params.get(2))) {
+                        activeInfoRequest.addMembers(params.get(3));
+                    }
+                }
+                case "366" -> {
+                    if (params.size() >= 2 && activeInfoRequest.matchesChannel(params.get(1))) {
+                        activeInfoRequest.markNamesComplete();
+                    }
+                }
+                case "322" -> {
+                    if (params.size() >= 3 && activeInfoRequest.matchesChannel(params.get(1))) {
+                        try {
+                            activeInfoRequest.setMemberCount(Integer.parseInt(params.get(2)));
+                        } catch (NumberFormatException ignored) {
+                            // Залишимо memberCount як null -> "недоступно"
+                        }
+                    }
+                }
+                case "323" -> activeInfoRequest.markListComplete();
+                default -> {
+                    return;
+                }
+            }
+
+            if (activeInfoRequest.isComplete()) {
+                summaryToPrint = activeInfoRequest.formatSummary();
+                clearActiveInfoRequestLocked();
+            }
+        }
+
+        if (summaryToPrint != null) {
+            MessageOutput currentOutput = output;
+            if (currentOutput != null) {
+                currentOutput.writeLine(summaryToPrint);
+            }
+        }
+    }
+
+    private void handleInfoTimeout(ChannelInfoRequest expected) {
+        String summaryToPrint = null;
+        synchronized (infoLock) {
+            if (activeInfoRequest != expected) {
+                return;
+            }
+            summaryToPrint = activeInfoRequest.formatSummary();
+            clearActiveInfoRequestLocked();
+        }
+
+        MessageOutput currentOutput = output;
+        if (currentOutput != null) {
+            currentOutput.writeLine(summaryToPrint);
+        }
+    }
+
     private boolean isOwnEvent(IrcMessage message) {
         if (registeredNickname == null || message.prefix() == null) {
             return false;
@@ -247,24 +416,17 @@ public class IrcClient {
         return nicknameEnd >= 0 ? prefix.substring(0, nicknameEnd) : prefix;
     }
 
-    public void disconnect() throws IOException {
-        Thread currentReader;
-        synchronized (this) {
-            currentReader = readerThread;
-        }
-
-        try {
-            ConnectionManager.getInstance().disconnect();
-        } finally {
-            registered = false;
-            registeredNickname = null;
-            if (currentReader != null && currentReader != Thread.currentThread()) {
-                try {
-                    currentReader.join();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
+    private static void validateChannelName(String channel) {
+        if (channel == null
+                || channel.length() < 2
+                || !channel.startsWith("#")
+                || channel.contains(" ")
+                || channel.contains(",")
+                || channel.indexOf('\r') >= 0
+                || channel.indexOf('\n') >= 0
+                || channel.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("Некоректна назва каналу.");
         }
     }
+
 }
