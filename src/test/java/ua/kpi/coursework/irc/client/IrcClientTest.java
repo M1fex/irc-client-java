@@ -17,6 +17,7 @@ import ua.kpi.coursework.irc.transport.ConnectionManager;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -82,6 +83,218 @@ class IrcClientTest {
                     byte[] partMessage = "PART #coursework\r\n".getBytes(StandardCharsets.UTF_8);
                     assertArrayEquals(partMessage,
                             accepted.getInputStream().readNBytes(partMessage.length));
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void collectsCompleteChannelInfoAndAllowsAnotherRequestAfterCompletion() throws Exception {
+        ConnectionManager.getInstance().disconnect();
+        LinkedBlockingQueue<String> messages = new LinkedBlockingQueue<>();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(5000L);
+
+            try {
+                try (Socket accepted = connectAndRegister(server, client, messages)) {
+                    BufferedReader serverInput = serverInput(accepted);
+
+                    client.getChannelInfo("#coursework");
+                    assertInfoCommandsReceived(serverInput);
+                    sendServerReplies(accepted, ":server 332 student #coursework :Java and IRC\r\n"
+                            + ":server 353 student = #coursework :alice @bob\r\n"
+                            + ":server 353 student = #coursework :carol\r\n"
+                            + ":server 366 student #coursework :End of /NAMES list\r\n"
+                            + ":server 322 student #coursework 3 :course topic\r\n"
+                            + ":server 323 student :End of /LIST\r\n");
+
+                    assertEquals("Інформація про #coursework: тема — Java and IRC; "
+                                    + "учасники — alice, @bob, carol; кількість — 3.",
+                            messages.poll(2, TimeUnit.SECONDS));
+                    assertNull(messages.poll(100, TimeUnit.MILLISECONDS));
+
+                    client.getChannelInfo("#coursework");
+                    assertInfoCommandsReceived(serverInput);
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void reportsChannelInfoWithoutTopic() throws Exception {
+        ConnectionManager.getInstance().disconnect();
+        LinkedBlockingQueue<String> messages = new LinkedBlockingQueue<>();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(5000L);
+
+            try {
+                try (Socket accepted = connectAndRegister(server, client, messages)) {
+                    BufferedReader serverInput = serverInput(accepted);
+                    client.getChannelInfo("#coursework");
+                    assertInfoCommandsReceived(serverInput);
+                    sendServerReplies(accepted, ":server 331 student #coursework :No topic is set\r\n"
+                            + ":server 353 student = #coursework :alice @bob\r\n"
+                            + ":server 366 student #coursework :End of /NAMES list\r\n"
+                            + ":server 322 student #coursework 2 :course topic\r\n"
+                            + ":server 323 student :End of /LIST\r\n");
+
+                    assertEquals("Інформація про #coursework: тема — не встановлено; "
+                                    + "учасники — alice, @bob; кількість — 2.",
+                            messages.poll(2, TimeUnit.SECONDS));
+                    assertNull(messages.poll(100, TimeUnit.MILLISECONDS));
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void rejectsParallelChannelInfoRequestsAndAllowsRetryAfterReply() throws Exception {
+        ConnectionManager.getInstance().disconnect();
+        LinkedBlockingQueue<String> messages = new LinkedBlockingQueue<>();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(5000L);
+
+            try {
+                try (Socket accepted = connectAndRegister(server, client, messages)) {
+                    BufferedReader serverInput = serverInput(accepted);
+                    client.getChannelInfo("#coursework");
+                    assertInfoCommandsReceived(serverInput);
+
+                    IllegalStateException exception = assertThrows(IllegalStateException.class,
+                            () -> client.getChannelInfo("#coursework"));
+                    assertEquals("Запит інформації про канал уже виконується.", exception.getMessage());
+
+                    sendServerReplies(accepted, ":server 332 student #coursework :Java and IRC\r\n"
+                            + ":server 353 student = #coursework :alice\r\n"
+                            + ":server 366 student #coursework :End of /NAMES list\r\n"
+                            + ":server 322 student #coursework 1 :course topic\r\n"
+                            + ":server 323 student :End of /LIST\r\n");
+                    assertEquals("Інформація про #coursework: тема — Java and IRC; "
+                                    + "учасники — alice; кількість — 1.",
+                            messages.poll(2, TimeUnit.SECONDS));
+
+                    client.getChannelInfo("#coursework");
+                    assertInfoCommandsReceived(serverInput);
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void printsPartialInfoAndClearsRequestAfterTimeout() throws Exception {
+        ConnectionManager.getInstance().disconnect();
+        LinkedBlockingQueue<String> messages = new LinkedBlockingQueue<>();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(150L);
+
+            try {
+                try (Socket accepted = connectAndRegister(server, client, messages)) {
+                    BufferedReader serverInput = serverInput(accepted);
+                    client.getChannelInfo("#coursework");
+                    sendServerReplies(accepted, ":server 332 student #coursework :Java and IRC\r\n"
+                            + ":server 353 student = #coursework :alice @bob\r\n"
+                            + ":server 366 student #coursework :End of /NAMES list\r\n");
+                    assertInfoCommandsReceived(serverInput);
+
+                    assertEquals("Інформація про #coursework: тема — Java and IRC; "
+                                    + "учасники — alice, @bob; кількість — недоступно.",
+                            messages.poll(2, TimeUnit.SECONDS));
+
+                    client.getChannelInfo("#coursework");
+                    assertInfoCommandsReceived(serverInput);
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void clearsInfoRequestWhenSendingFailsWithIoException() throws Exception {
+        ConnectionManager.getInstance().disconnect();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(5000L);
+            client.setServer("127.0.0.1", server.getLocalPort());
+
+            try {
+                client.connect();
+                try (Socket accepted = server.accept()) {
+                    accepted.setSoTimeout(2000);
+                    BufferedReader serverInput = serverInput(accepted);
+                    assertEquals("NICK student", serverInput.readLine());
+                    assertEquals("USER student 0 * :IRC coursework", serverInput.readLine());
+                    sendServerReplies(accepted, ":server 001 student :Welcome\r\n");
+                    client.readServerMessage();
+
+                    accepted.setSoLinger(true, 0);
+                }
+
+                assertThrows(IOException.class, client::readServerMessage);
+                assertThrows(IOException.class, () -> client.getChannelInfo("#coursework"));
+                assertThrows(IOException.class, () -> client.getChannelInfo("#coursework"));
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void disconnectClearsActiveChannelInfoRequest() throws IOException {
+        ConnectionManager.getInstance().disconnect();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(5000L);
+            client.setServer("127.0.0.1", server.getLocalPort());
+
+            try {
+                client.connect();
+                try (Socket firstConnection = server.accept()) {
+                    firstConnection.setSoTimeout(2000);
+                    BufferedReader serverInput = new BufferedReader(
+                            new InputStreamReader(firstConnection.getInputStream(), StandardCharsets.UTF_8));
+                    assertEquals("NICK student", serverInput.readLine());
+                    assertEquals("USER student 0 * :IRC coursework", serverInput.readLine());
+                    firstConnection.getOutputStream().write(
+                            ":server 001 student :Welcome\r\n".getBytes(StandardCharsets.UTF_8));
+                    firstConnection.getOutputStream().flush();
+                    client.readServerMessage();
+
+                    client.getChannelInfo("#coursework");
+                    assertEquals("TOPIC #coursework", serverInput.readLine());
+                    assertEquals("NAMES #coursework", serverInput.readLine());
+                    assertEquals("LIST #coursework", serverInput.readLine());
+                    client.disconnect();
+                }
+
+                client.connect();
+                try (Socket secondConnection = server.accept()) {
+                    secondConnection.setSoTimeout(2000);
+                    BufferedReader serverInput = new BufferedReader(
+                            new InputStreamReader(secondConnection.getInputStream(), StandardCharsets.UTF_8));
+                    assertEquals("NICK student", serverInput.readLine());
+                    assertEquals("USER student 0 * :IRC coursework", serverInput.readLine());
+                    secondConnection.getOutputStream().write(
+                            ":server 001 student :Welcome\r\n".getBytes(StandardCharsets.UTF_8));
+                    secondConnection.getOutputStream().flush();
+                    client.readServerMessage();
+
+                    client.getChannelInfo("#coursework");
+                    assertEquals("TOPIC #coursework", serverInput.readLine());
+                    assertEquals("NAMES #coursework", serverInput.readLine());
+                    assertEquals("LIST #coursework", serverInput.readLine());
                 }
             } finally {
                 client.disconnect();
@@ -430,5 +643,36 @@ class IrcClientTest {
                 client.disconnect();
             }
         }
+    }
+
+    private static Socket connectAndRegister(ServerSocket server, IrcClient client,
+                                             LinkedBlockingQueue<String> messages) throws Exception {
+        client.setServer("127.0.0.1", server.getLocalPort());
+        client.connect();
+        Socket accepted = server.accept();
+        accepted.setSoTimeout(2000);
+        BufferedReader serverInput = serverInput(accepted);
+        assertEquals("NICK student", serverInput.readLine());
+        assertEquals("USER student 0 * :IRC coursework", serverInput.readLine());
+
+        client.startReading(messages::add);
+        sendServerReplies(accepted, ":server 001 student :Welcome\r\n");
+        assertEquals("IRC-реєстрацію підтверджено.", messages.poll(2, TimeUnit.SECONDS));
+        return accepted;
+    }
+
+    private static BufferedReader serverInput(Socket socket) throws IOException {
+        return new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+    }
+
+    private static void assertInfoCommandsReceived(BufferedReader serverInput) throws IOException {
+        assertEquals("TOPIC #coursework", serverInput.readLine());
+        assertEquals("NAMES #coursework", serverInput.readLine());
+        assertEquals("LIST #coursework", serverInput.readLine());
+    }
+
+    private static void sendServerReplies(Socket socket, String replies) throws IOException {
+        socket.getOutputStream().write(replies.getBytes(StandardCharsets.UTF_8));
+        socket.getOutputStream().flush();
     }
 }

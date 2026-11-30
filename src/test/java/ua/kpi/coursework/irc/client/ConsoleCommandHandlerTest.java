@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import ua.kpi.coursework.irc.transport.ConnectionManager;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConsoleCommandHandlerTest {
@@ -63,6 +64,107 @@ class ConsoleCommandHandlerTest {
                 "Використання: /msg <канал> <текст>",
                 "Використання: /msg <канал> <текст>",
                 "Використання: /msg <канал> <текст>"), messages);
+    }
+
+    @Test
+    void reportsRegistrationRequirementForInfoWhenNotRegistered() {
+        List<String> messages = new ArrayList<>();
+        IrcClient client = new IrcClient() {
+            @Override
+            public boolean isRegistered() {
+                return false;
+            }
+
+            @Override
+            public void getChannelInfo(String channel) {
+                throw new IllegalStateException("IRC-реєстрацію ще не підтверджено.");
+            }
+        };
+        ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add);
+
+        assertTrue(handler.handle("/info #coursework"));
+
+        assertEquals(List.of(
+                "Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації."), messages);
+    }
+
+    @Test
+    void reportsInfoRequestFailureWhenRegistered() {
+        List<String> messages = new ArrayList<>();
+        IrcClient client = new IrcClient() {
+            @Override
+            public boolean isRegistered() {
+                return true;
+            }
+
+            @Override
+            public void getChannelInfo(String channel) {
+                throw new IllegalStateException("Запит інформації про канал вже активний.");
+            }
+        };
+        ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add);
+
+        assertTrue(handler.handle("/info #coursework"));
+
+        assertEquals(List.of("Запит інформації про канал вже активний."), messages);
+    }
+
+    @Test
+    void sendsInfoCommandAndDisplaysServerSummaryOverLocalSocket() throws Exception {
+        ConnectionManager.getInstance().disconnect();
+        LinkedBlockingQueue<String> messages = new LinkedBlockingQueue<>();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(5000L);
+            client.setServer("127.0.0.1", server.getLocalPort());
+            ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add);
+
+            try {
+                assertTrue(handler.handle("/connect"));
+                try (Socket accepted = server.accept()) {
+                    accepted.setSoTimeout(2000);
+                    BufferedReader serverInput = new BufferedReader(
+                            new InputStreamReader(accepted.getInputStream(), StandardCharsets.UTF_8));
+                    assertEquals("NICK student", serverInput.readLine());
+                    assertEquals("USER student 0 * :IRC coursework", serverInput.readLine());
+                    assertEquals("TCP-з’єднання встановлено.", messages.poll(2, TimeUnit.SECONDS));
+
+                    accepted.getOutputStream().write(
+                            ":server 001 student :Welcome\r\n".getBytes(StandardCharsets.UTF_8));
+                    accepted.getOutputStream().flush();
+                    assertEquals("IRC-реєстрацію підтверджено.", messages.poll(2, TimeUnit.SECONDS));
+
+                    assertTrue(handler.handle("/info #coursework"));
+                    assertEquals("Запит інформації про канал #coursework надіслано.",
+                            messages.poll(2, TimeUnit.SECONDS));
+                    assertEquals("TOPIC #coursework", serverInput.readLine());
+                    assertEquals("NAMES #coursework", serverInput.readLine());
+                    assertEquals("LIST #coursework", serverInput.readLine());
+
+                    accepted.getOutputStream().write((":server 332 student #coursework :Java and IRC\r\n"
+                            + ":server 353 student = #coursework :alice @bob\r\n"
+                            + ":server 353 student = #coursework :carol\r\n"
+                            + ":server 366 student #coursework :End of /NAMES list\r\n"
+                            + ":server 322 student #coursework 3 :course topic\r\n"
+                            + ":server 323 student :End of /LIST\r\n").getBytes(StandardCharsets.UTF_8));
+                    accepted.getOutputStream().flush();
+
+                    assertEquals("Інформація про #coursework: тема — Java and IRC; "
+                                    + "учасники — alice, @bob, carol; кількість — 3.",
+                            messages.poll(2, TimeUnit.SECONDS));
+                    assertNull(messages.poll(100, TimeUnit.MILLISECONDS));
+
+                    assertTrue(handler.handle("/info #coursework"));
+                    assertEquals("Запит інформації про канал #coursework надіслано.",
+                            messages.poll(2, TimeUnit.SECONDS));
+                    assertEquals("TOPIC #coursework", serverInput.readLine());
+                    assertEquals("NAMES #coursework", serverInput.readLine());
+                    assertEquals("LIST #coursework", serverInput.readLine());
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
     }
 
     @Test

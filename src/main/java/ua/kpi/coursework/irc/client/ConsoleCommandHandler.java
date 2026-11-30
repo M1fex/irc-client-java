@@ -28,6 +28,7 @@ public class ConsoleCommandHandler {
                 output.writeLine("/part <канал> - вихід із каналу");
                 output.writeLine("/channels - список каналів");
                 output.writeLine("/msg <канал> <текст> - надсилання повідомлення до каналу");
+                output.writeLine("/info <канал> - інформація про канал");
                 output.writeLine("/quit - вихід із системи");
                 return true;
             }
@@ -135,6 +136,23 @@ public class ConsoleCommandHandler {
                     output.writeLine("З’єднання вже відкрите.");
                 } catch (IOException e) {
                     output.writeLine("Не вдалося підключитися до сервера.");
+                }
+                return true;
+            }
+            case "/info" -> {
+                try {
+                    client.getChannelInfo(arguments.strip());
+                    output.writeLine("Запит інформації про канал " + arguments.strip() + " надіслано.");
+                } catch (IllegalArgumentException e) {
+                    output.writeLine("Використання: /info <канал>");
+                } catch (IllegalStateException e) {
+                    if (!client.isRegistered()) {
+                        output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
+                    } else {
+                        output.writeLine(e.getMessage());
+                    }
+                } catch (IOException e) {
+                    output.writeLine("Не вдалося отримати інформацію про канал.");
                 }
                 return true;
             }
