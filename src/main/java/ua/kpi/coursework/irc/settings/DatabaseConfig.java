@@ -1,7 +1,5 @@
 package ua.kpi.coursework.irc.settings;
 
-import java.util.Objects;
-
 public record DatabaseConfig(String url, String user, String password, String profile) {
     public DatabaseConfig {
         if (url == null || url.isBlank()) {
