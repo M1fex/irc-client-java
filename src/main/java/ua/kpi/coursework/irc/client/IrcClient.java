@@ -40,15 +40,15 @@ public class IrcClient {
     }
 
     public void setServer(String host, int port) {
-        settings = new Settings(host, port, settings.nickname());
+        settings = settings.withServer(host, port);
     }
 
     public void setNickname(String nickname) {
-        settings = new Settings(settings.host(), settings.port(), nickname);
+        settings = settings.withNickname(nickname);
     }
 
     public void requestNicknameChange(String nickname) throws IOException {
-        Settings requestedSettings = new Settings(settings.host(), settings.port(), nickname);
+        Settings requestedSettings = settings.withNickname(nickname);
         if (!isRegistered()) {
             throw new IllegalStateException("IRC-реєстрацію ще не підтверджено.");
         }
