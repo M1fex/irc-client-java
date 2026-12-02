@@ -9,10 +9,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Test;
 
 import ua.kpi.coursework.irc.settings.Settings;
+import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.settings.SettingsStore;
 import ua.kpi.coursework.irc.settings.SettingsStoreException;
 import ua.kpi.coursework.irc.transport.ConnectionManager;
@@ -65,6 +67,11 @@ class MainTest {
                 public void save(Settings settings) {
                     throw new UnsupportedOperationException("not used in this test");
                 }
+
+                @Override
+                public Settings update(SettingsChange change) {
+                    return change.applyTo(stored);
+                }
             };
             LaunchOptions options = LaunchOptions.parse(new String[]{"--nick", "cli-nick"}, Map.of());
 
@@ -95,6 +102,11 @@ class MainTest {
             public void save(Settings settings) {
                 throw new UnsupportedOperationException("not used in this test");
             }
+
+            @Override
+            public Settings update(SettingsChange change) {
+                throw new UnsupportedOperationException("not used in this test");
+            }
         };
 
         Main.run(factory, LaunchOptions.parse(new String[0], Map.of()), failingStore);
@@ -102,5 +114,49 @@ class MainTest {
         assertEquals("Не вдалося завантажити збережені налаштування: db is down",
                 factory.messages().get(0));
         assertEquals("Невідома команда.", factory.messages().get(1));
+    }
+
+    @Test
+    void savesSettingsChangesBeforeQuit() throws IOException {
+        RecordingStore store = new RecordingStore();
+        ScriptUiFactory factory = new ScriptUiFactory(List.of(
+                "/nick saved-nick",
+                "/user new_user New Real Name",
+                "/quit"));
+
+        Main.run(factory, LaunchOptions.parse(new String[0], Map.of()), store);
+
+        assertEquals("saved-nick", store.current.nickname());
+        assertEquals("new_user", store.current.username());
+        assertEquals("New Real Name", store.current.realname());
+        assertEquals(List.of(
+                SettingsChange.nickname("saved-nick"),
+                SettingsChange.user("new_user", "New Real Name")), store.changes);
+        assertEquals(List.of(
+                "Нік збережено.",
+                "Дані користувача збережено.",
+                "Роботу завершено."), factory.messages());
+    }
+
+    private static class RecordingStore implements SettingsStore {
+        private final List<SettingsChange> changes = new CopyOnWriteArrayList<>();
+        private volatile Settings current = Settings.defaults();
+
+        @Override
+        public Optional<Settings> load() {
+            return Optional.of(current);
+        }
+
+        @Override
+        public void save(Settings settings) {
+            current = settings;
+        }
+
+        @Override
+        public Settings update(SettingsChange change) {
+            changes.add(change);
+            current = change.applyTo(current);
+            return current;
+        }
     }
 }

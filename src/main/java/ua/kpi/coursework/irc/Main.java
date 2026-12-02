@@ -7,6 +7,7 @@ import java.util.Scanner;
 
 import ua.kpi.coursework.irc.client.ConsoleCommandHandler;
 import ua.kpi.coursework.irc.client.IrcClient;
+import ua.kpi.coursework.irc.client.SettingsSaver;
 import ua.kpi.coursework.irc.settings.DatabaseConfig;
 import ua.kpi.coursework.irc.settings.PostgresSettingsStore;
 import ua.kpi.coursework.irc.settings.Settings;
@@ -60,7 +61,12 @@ public class Main {
 
         Settings effective = options.applyTo(stored);
         IrcClient client = new IrcClient(effective);
-        ConsoleCommandHandler handler = new ConsoleCommandHandler(client, output);
+        SettingsSaver settingsSaver = store == null ? null : new SettingsSaver(store, output);
+        if (settingsSaver != null) {
+            client.setSettingsChangeListener(change ->
+                    settingsSaver.save(change, "Нік збережено в профілі."));
+        }
+        ConsoleCommandHandler handler = new ConsoleCommandHandler(client, output, settingsSaver);
 
         try {
             while (true) {
@@ -70,7 +76,13 @@ public class Main {
                 }
             }
         } finally {
-            client.disconnect();
+            try {
+                client.disconnect();
+            } finally {
+                if (settingsSaver != null) {
+                    settingsSaver.close();
+                }
+            }
         }
     }
 

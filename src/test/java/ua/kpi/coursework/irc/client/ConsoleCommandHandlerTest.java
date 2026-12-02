@@ -6,16 +6,24 @@ import java.io.InputStreamReader;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
+import ua.kpi.coursework.irc.settings.Settings;
+import ua.kpi.coursework.irc.settings.SettingsChange;
+import ua.kpi.coursework.irc.settings.SettingsStore;
+import ua.kpi.coursework.irc.settings.SettingsStoreException;
 import ua.kpi.coursework.irc.transport.ConnectionManager;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +35,8 @@ class ConsoleCommandHandlerTest {
 
         assertTrue(handler.handle("/help"));
         assertTrue(messages.contains("/connect - підключення до сервера"));
+        assertTrue(messages.contains("/disconnect - закриття з’єднання без виходу"));
+        assertTrue(messages.contains("/user <ім’я> <опис> - зміна даних користувача"));
         assertTrue(messages.contains("/join <канал> - приєднання до каналу"));
         assertTrue(messages.contains("/part <канал> - вихід із каналу"));
         assertTrue(messages.contains("/channels - список каналів"));
@@ -443,5 +453,153 @@ class ConsoleCommandHandlerTest {
         }
 
         assertEquals(List.of("З’єднання вже відкрите.", "Невідома команда."), messages);
+    }
+
+    @Test
+    void serverCommandUpdatesSettingsAndPersistsOnlyServerFields() {
+        RecordingStore store = new RecordingStore();
+        List<String> messages = new CopyOnWriteArrayList<>();
+        IrcClient client = new IrcClient();
+        SettingsSaver saver = new SettingsSaver(store, messages::add);
+
+        try {
+            ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
+
+            assertTrue(handler.handle("/server irc.example.org 7000"));
+            assertTrue(saver.awaitIdle(Duration.ofSeconds(2)));
+
+            assertEquals("irc.example.org", client.settings().host());
+            assertEquals(7000, client.settings().port());
+            assertEquals(List.of(SettingsChange.server("irc.example.org", 7000)), store.changes);
+            assertEquals(List.of("Налаштування сервера збережено."), messages);
+        } finally {
+            saver.close();
+        }
+    }
+
+    @Test
+    void userCommandUpdatesSettingsAndPersistsOnlyUserFields() {
+        RecordingStore store = new RecordingStore();
+        List<String> messages = new CopyOnWriteArrayList<>();
+        IrcClient client = new IrcClient();
+        SettingsSaver saver = new SettingsSaver(store, messages::add);
+
+        try {
+            ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
+
+            assertTrue(handler.handle("/user alice_u Alice Wonderland"));
+            assertTrue(saver.awaitIdle(Duration.ofSeconds(2)));
+
+            assertEquals("alice_u", client.settings().username());
+            assertEquals("Alice Wonderland", client.settings().realname());
+            assertEquals(List.of(SettingsChange.user("alice_u", "Alice Wonderland")), store.changes);
+            assertEquals(List.of("Дані користувача збережено."), messages);
+        } finally {
+            saver.close();
+        }
+    }
+
+    @Test
+    void nickCommandBeforeConnectPersistsNickname() {
+        RecordingStore store = new RecordingStore();
+        List<String> messages = new CopyOnWriteArrayList<>();
+        IrcClient client = new IrcClient();
+        SettingsSaver saver = new SettingsSaver(store, messages::add);
+
+        try {
+            ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
+
+            assertTrue(handler.handle("/nick alice"));
+            assertTrue(saver.awaitIdle(Duration.ofSeconds(2)));
+
+            assertEquals("alice", client.settings().nickname());
+            assertEquals(List.of(SettingsChange.nickname("alice")), store.changes);
+            assertEquals(List.of("Нік збережено."), messages);
+        } finally {
+            saver.close();
+        }
+    }
+
+    @Test
+    void serverCommandReportsStoreFailure() {
+        RecordingStore store = new RecordingStore() {
+            @Override
+            public Settings update(SettingsChange change) throws SettingsStoreException {
+                throw new SettingsStoreException("db is down");
+            }
+        };
+        List<String> messages = new CopyOnWriteArrayList<>();
+        IrcClient client = new IrcClient();
+        SettingsSaver saver = new SettingsSaver(store, messages::add);
+
+        try {
+            ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
+
+            assertTrue(handler.handle("/server irc.example.org 7000"));
+            assertTrue(saver.awaitIdle(Duration.ofSeconds(2)));
+
+            assertEquals(List.of("Не вдалося зберегти налаштування: db is down"), messages);
+        } finally {
+            saver.close();
+        }
+    }
+
+    @Test
+    void reportsDisconnectWhenConnectionIsNotOpen() {
+        List<String> messages = new ArrayList<>();
+        ConsoleCommandHandler handler = new ConsoleCommandHandler(new IrcClient(), messages::add);
+
+        assertTrue(handler.handle("/disconnect"));
+
+        assertEquals(List.of("З’єднання не відкрито."), messages);
+    }
+
+    @Test
+    void disconnectClosesConnectionAndKeepsApplicationRunning() throws IOException {
+        ConnectionManager manager = ConnectionManager.getInstance();
+        manager.disconnect();
+        List<String> messages = new ArrayList<>();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient();
+            client.setServer("127.0.0.1", server.getLocalPort());
+            ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add);
+            try {
+                assertTrue(handler.handle("/connect"));
+                assertTrue(manager.isConnected());
+
+                assertTrue(handler.handle("/disconnect"));
+
+                assertFalse(manager.isConnected());
+                assertTrue(handler.handle("/foo"));
+            } finally {
+                client.disconnect();
+            }
+        }
+
+        assertEquals(List.of("TCP-з’єднання встановлено.", "З’єднання закрито.", "Невідома команда."),
+                messages);
+    }
+
+    private static class RecordingStore implements SettingsStore {
+        private final List<SettingsChange> changes = new CopyOnWriteArrayList<>();
+        private volatile Settings current = Settings.defaults();
+
+        @Override
+        public Optional<Settings> load() {
+            return Optional.of(current);
+        }
+
+        @Override
+        public void save(Settings settings) {
+            current = settings;
+        }
+
+        @Override
+        public Settings update(SettingsChange change) throws SettingsStoreException {
+            changes.add(change);
+            current = change.applyTo(current);
+            return current;
+        }
     }
 }

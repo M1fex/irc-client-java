@@ -86,6 +86,41 @@ class PostgresSettingsStoreTest {
     }
 
     @Test
+    void updateChangesOnlyProvidedFields() throws Exception {
+        PostgresSettingsStore store = store("frank");
+        store.save(new Settings("a.example.org", 6667, "frank", "frank_u", "Frank"));
+
+        Settings updated = store.update(SettingsChange.nickname("frank2"));
+
+        assertEquals(new Settings("a.example.org", 6667, "frank2", "frank_u", "Frank"), updated);
+        assertEquals(Optional.of(updated), store.load());
+        assertEquals(1, countRows("frank"));
+    }
+
+    @Test
+    void updateCreatesMissingProfileFromDefaults() throws Exception {
+        PostgresSettingsStore store = store("gina");
+
+        Settings updated = store.update(SettingsChange.server("other.example.org", 7000));
+
+        Settings expected = new Settings("other.example.org", 7000,
+                Settings.DEFAULT_NICKNAME, Settings.DEFAULT_USERNAME, Settings.DEFAULT_REALNAME);
+        assertEquals(expected, updated);
+        assertEquals(Optional.of(expected), store.load());
+    }
+
+    @Test
+    void updateUserFieldsKeepsServerAndNickname() throws Exception {
+        PostgresSettingsStore store = store("henry");
+        store.save(new Settings("a.example.org", 6667, "henry", "henry_u", "Henry"));
+
+        store.update(SettingsChange.user("henry_new", "Henry New"));
+
+        assertEquals(Optional.of(new Settings("a.example.org", 6667, "henry",
+                "henry_new", "Henry New")), store.load());
+    }
+
+    @Test
     void profilesAreIsolated() throws Exception {
         store("carol").save(new Settings("a.example.org", 6667, "carol", "carol", "Carol"));
         store("dave").save(new Settings("b.example.org", 6697, "dave", "dave", "Dave"));

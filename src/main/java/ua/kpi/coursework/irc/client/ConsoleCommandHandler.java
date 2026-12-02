@@ -1,16 +1,24 @@
 package ua.kpi.coursework.irc.client;
 
 import java.io.IOException;
+import java.time.Duration;
 
+import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.ui.MessageOutput;
 
 public class ConsoleCommandHandler {
     private final IrcClient client;
     private final MessageOutput output;
+    private final SettingsSaver settingsSaver;
 
     public ConsoleCommandHandler(IrcClient client, MessageOutput output) {
+        this(client, output, null);
+    }
+
+    public ConsoleCommandHandler(IrcClient client, MessageOutput output, SettingsSaver settingsSaver) {
         this.client = client;
         this.output = output;
+        this.settingsSaver = settingsSaver;
     }
 
     public boolean handle(String command){
@@ -23,7 +31,9 @@ public class ConsoleCommandHandler {
                 output.writeLine("/help - список команд");
                 output.writeLine("/server <хост> <порт> - зміна параметрів сервера");
                 output.writeLine("/nick <нік> - зміна псевдоніма");
+                output.writeLine("/user <ім’я> <опис> - зміна даних користувача");
                 output.writeLine("/connect - підключення до сервера");
+                output.writeLine("/disconnect - закриття з’єднання без виходу");
                 output.writeLine("/join <канал> - приєднання до каналу");
                 output.writeLine("/part <канал> - вихід із каналу");
                 output.writeLine("/channels - список каналів");
@@ -43,7 +53,9 @@ public class ConsoleCommandHandler {
                     int port = Integer.parseInt(serverArguments[1]);
                     client.setServer(host, port);
 
-                    output.writeLine("Налаштування сервера оновлено.");
+                    persist(SettingsChange.server(host, port),
+                            "Налаштування сервера збережено.",
+                            "Налаштування сервера оновлено.");
                 } catch (IllegalArgumentException e) {
                     output.writeLine("Некоректні параметри сервера. Використання: /server <хост> <порт від 1 до 65535>.");
                 }
@@ -56,7 +68,7 @@ public class ConsoleCommandHandler {
                         output.writeLine("Запит на зміну ніку надіслано.");
                     } else {
                         client.setNickname(arguments);
-                        output.writeLine("Нік оновлено.");
+                        persist(SettingsChange.nickname(arguments), "Нік збережено.", "Нік оновлено.");
                     }
                 } catch (IllegalArgumentException e) {
                     output.writeLine("Некоректний нік. Використання: /nick <нік без пробілів>.");
@@ -65,6 +77,33 @@ public class ConsoleCommandHandler {
                 } catch (IOException e) {
                     output.writeLine("Не вдалося надіслати запит на зміну ніку.");
                 }
+                return true;
+            }
+            case "/user" -> {
+                String[] userArguments = arguments.strip().split("\\s+", 2);
+                if (userArguments.length != 2
+                        || userArguments[0].isBlank()
+                        || userArguments[1].isBlank()) {
+                    output.writeLine("Використання: /user <ім’я без пробілів> <опис>");
+                    return true;
+                }
+
+                String username = userArguments[0];
+                String realname = userArguments[1].strip();
+                try {
+                    client.setUser(username, realname);
+                } catch (IllegalArgumentException e) {
+                    output.writeLine("Некоректні дані користувача. "
+                            + "Використання: /user <ім’я без пробілів> <опис>");
+                    return true;
+                }
+
+                String note = client.isRegistered()
+                        ? " Нові дані застосуються після наступного /connect."
+                        : "";
+                persist(SettingsChange.user(username, realname),
+                        "Дані користувача збережено." + note,
+                        "Дані користувача оновлено." + note);
                 return true;
             }
             case "/join" -> {
@@ -124,6 +163,9 @@ public class ConsoleCommandHandler {
                 return true;
             }
             case "/quit" -> {
+                if (settingsSaver != null) {
+                    settingsSaver.awaitIdle(Duration.ofSeconds(20));
+                }
                 output.writeLine("Роботу завершено.");
                 return false;
             }
@@ -136,6 +178,19 @@ public class ConsoleCommandHandler {
                     output.writeLine("З’єднання вже відкрите.");
                 } catch (IOException e) {
                     output.writeLine("Не вдалося підключитися до сервера.");
+                }
+                return true;
+            }
+            case "/disconnect" -> {
+                if (!client.isConnected()) {
+                    output.writeLine("З’єднання не відкрито.");
+                    return true;
+                }
+                try {
+                    client.disconnect();
+                    output.writeLine("З’єднання закрито.");
+                } catch (IOException e) {
+                    output.writeLine("Не вдалося закрити з’єднання.");
                 }
                 return true;
             }
@@ -160,6 +215,14 @@ public class ConsoleCommandHandler {
                 output.writeLine("Невідома команда.");
                 return true;
             }
+        }
+    }
+
+    private void persist(SettingsChange change, String savedMessage, String withoutStoreMessage) {
+        if (settingsSaver == null) {
+            output.writeLine(withoutStoreMessage);
+        } else {
+            settingsSaver.save(change, savedMessage);
         }
     }
 }

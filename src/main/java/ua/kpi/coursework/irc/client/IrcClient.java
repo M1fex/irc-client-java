@@ -7,10 +7,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import ua.kpi.coursework.irc.protocol.IrcMessage;
 import ua.kpi.coursework.irc.protocol.IrcMessageBuilder;
 import ua.kpi.coursework.irc.settings.Settings;
+import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.transport.ConnectionManager;
 import ua.kpi.coursework.irc.ui.MessageOutput;
 
@@ -21,6 +23,7 @@ public class IrcClient {
     private volatile boolean registered;
     private volatile String registeredNickname;
     private volatile MessageOutput output;
+    private volatile Consumer<SettingsChange> settingsChangeListener = change -> { };
     private Thread readerThread;
 
     private final Object infoLock = new Object();
@@ -58,12 +61,21 @@ public class IrcClient {
         return settings;
     }
 
+    /** Отримує підтверджені зміни, які треба зберегти у профілі. */
+    public void setSettingsChangeListener(Consumer<SettingsChange> listener) {
+        this.settingsChangeListener = Objects.requireNonNull(listener, "listener");
+    }
+
     public void setServer(String host, int port) {
         settings = settings.withServer(host, port);
     }
 
     public void setNickname(String nickname) {
         settings = settings.withNickname(nickname);
+    }
+
+    public void setUser(String username, String realname) {
+        settings = settings.withUser(username, realname);
     }
 
     public void requestNicknameChange(String nickname) throws IOException {
@@ -132,6 +144,10 @@ public class IrcClient {
 
     public boolean isRegistered() {
         return registered;
+    }
+
+    public boolean isConnected() {
+        return ConnectionManager.getInstance().isConnected();
     }
 
     public void joinChannel(String channel) throws IOException {
@@ -313,6 +329,7 @@ public class IrcClient {
             if (!nickname.isBlank() && nickname.chars().noneMatch(Character::isWhitespace)) {
                 settings = settings.withNickname(nickname);
                 registeredNickname = nickname;
+                settingsChangeListener.accept(SettingsChange.nickname(nickname));
                 MessageOutput currentOutput = output;
                 if (currentOutput != null) {
                     currentOutput.writeLine("Нік змінено на " + nickname + ".");

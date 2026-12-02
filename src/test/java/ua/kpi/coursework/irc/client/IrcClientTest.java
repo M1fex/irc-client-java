@@ -6,6 +6,7 @@ import java.io.InputStreamReader;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -13,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 import ua.kpi.coursework.irc.settings.Settings;
+import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.transport.ConnectionManager;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -69,6 +71,45 @@ class IrcClientTest {
                     assertEquals("alice2", client.settings().nickname());
                     assertEquals("alice_u", client.settings().username());
                     assertEquals("Alice Wonderland", client.settings().realname());
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void notifiesListenerOnlyForServerConfirmedNicknameChange() throws IOException {
+        ConnectionManager.getInstance().disconnect();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(new Settings(
+                    "127.0.0.1", server.getLocalPort(), "alice", "alice_u", "Alice Wonderland"));
+            List<SettingsChange> changes = new ArrayList<>();
+            client.setSettingsChangeListener(changes::add);
+
+            try {
+                client.connect();
+                try (Socket accepted = server.accept()) {
+                    accepted.setSoTimeout(2000);
+                    BufferedReader serverInput = serverInput(accepted);
+                    assertEquals("NICK alice", serverInput.readLine());
+                    assertEquals("USER alice_u 0 * :Alice Wonderland", serverInput.readLine());
+
+                    sendServerReplies(accepted, ":server 001 alice :Welcome\r\n");
+                    client.readServerMessage();
+
+                    sendServerReplies(accepted,
+                            ":server 433 alice alice2 :Nickname is already in use\r\n");
+                    client.readServerMessage();
+                    assertTrue(changes.isEmpty());
+                    assertEquals("alice", client.settings().nickname());
+
+                    sendServerReplies(accepted, ":alice!~alice@127.0.0.1 NICK :alice2\r\n");
+                    client.readServerMessage();
+
+                    assertEquals(List.of(SettingsChange.nickname("alice2")), changes);
+                    assertEquals("alice2", client.settings().nickname());
                 }
             } finally {
                 client.disconnect();
