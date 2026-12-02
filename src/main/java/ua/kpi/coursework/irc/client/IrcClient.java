@@ -53,7 +53,7 @@ public class IrcClient {
     }
 
     /** Замінює активні налаштування, наприклад після завантаження профілю або зміни прапорців запуску. */
-    public void applySettings(Settings settings) {
+    public synchronized void applySettings(Settings settings) {
         this.settings = Objects.requireNonNull(settings, "settings");
     }
 
@@ -77,15 +77,15 @@ public class IrcClient {
         this.settingsChangeListener = Objects.requireNonNull(listener, "listener");
     }
 
-    public void setServer(String host, int port) {
+    public synchronized void setServer(String host, int port) {
         settings = settings.withServer(host, port);
     }
 
-    public void setNickname(String nickname) {
+    public synchronized void setNickname(String nickname) {
         settings = settings.withNickname(nickname);
     }
 
-    public void setUser(String username, String realname) {
+    public synchronized void setUser(String username, String realname) {
         settings = settings.withUser(username, realname);
     }
 
