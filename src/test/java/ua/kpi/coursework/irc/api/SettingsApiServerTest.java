@@ -126,6 +126,37 @@ class SettingsApiServerTest {
     }
 
     @Test
+    void selectionIsExplicitAndProfilePatchDoesNotChangeIt() throws Exception {
+        String token = register();
+        patch(token, """
+                {"host":"a.example.org","port":6667,"nickname":"alice"}
+                """);
+        HttpResponse<String> select = select(token, "b.example.org", 7000);
+        assertEquals(200, select.statusCode(), select.body());
+
+        assertEquals("b.example.org", selection(token).get("host").asText());
+        patch(token, """
+                {"host":"a.example.org","port":6667,"nickname":"alice2"}
+                """);
+        assertEquals("b.example.org", selection(token).get("host").asText());
+
+        assertEquals(404, get(token, "").statusCode());
+        patch(token, """
+                {"host":"b.example.org","port":7000,"nickname":"bob"}
+                """);
+        assertEquals("bob", JSON.readTree(get(token, "").body()).get("nickname").asText());
+    }
+
+    @Test
+    void selectionRequiresAuthentication() throws Exception {
+        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(
+                        server.baseUri().resolve("selection"))
+                .timeout(Duration.ofSeconds(3)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(401, response.statusCode());
+    }
+
+    @Test
     void rejectsMissingOrInvalidToken() throws Exception {
         HttpResponse<String> missing = HTTP.send(HttpRequest.newBuilder(
                         server.baseUri().resolve("settings"))
@@ -169,6 +200,30 @@ class SettingsApiServerTest {
                 .GET()
                 .build(),
                 HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static HttpResponse<String> select(String token, String host, int port)
+            throws Exception {
+        return HTTP.send(HttpRequest.newBuilder(server.baseUri().resolve("selection"))
+                .timeout(Duration.ofSeconds(3))
+                .header("Authorization", "Bearer " + token)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(
+                        "{\"host\":\"" + host + "\",\"port\":" + port + "}"))
+                .build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static JsonNode selection(String token) throws Exception {
+        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(
+                        server.baseUri().resolve("selection"))
+                .timeout(Duration.ofSeconds(3))
+                .header("Authorization", "Bearer " + token)
+                .GET()
+                .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode(), response.body());
+        return JSON.readTree(response.body());
     }
 
     private static HttpResponse<String> patch(String token, String body) throws Exception {

@@ -110,6 +110,7 @@ public final class SettingsApiServer implements AutoCloseable {
     private void bind() {
         server.createContext("/installations", safe(this::handleInstallations));
         server.createContext("/settings", safe(this::handleSettings));
+        server.createContext("/selection", safe(this::handleSelection));
         server.createContext("/health", safe(this::handleHealth));
     }
 
@@ -129,6 +130,41 @@ public final class SettingsApiServer implements AutoCloseable {
             respond(exchange, 201, body);
         } catch (SettingsStoreException e) {
             throw new ApiException(503, "Сховище налаштувань недоступне: " + e.getMessage());
+        }
+    }
+
+    private void handleSelection(HttpExchange exchange) throws IOException {
+        String owner = authenticate(exchange);
+        String method = exchange.getRequestMethod();
+        try {
+            if ("GET".equals(method)) {
+                Optional<ProfileKey> key = profiles.lastSelectedKey(owner);
+                if (key.isEmpty()) {
+                    throw new ApiException(404, "Сервер ще не вибрано");
+                }
+                respond(exchange, 200, KeyResponse.from(key.get()));
+                return;
+            }
+            if ("POST".equals(method)) {
+                JsonNode body = readJson(exchange);
+                if (!body.isObject()) {
+                    throw new ApiException(400, "Тіло запиту має бути JSON-об'єктом");
+                }
+                String host = optionalText(body, "host");
+                Integer port = optionalInt(body, "port");
+                if (host == null || port == null) {
+                    throw new ApiException(400, "Потрібно передати і host, і port");
+                }
+                ProfileKey key = new ProfileKey(owner, host, port);
+                profiles.rememberServer(key);
+                respond(exchange, 200, KeyResponse.from(key));
+                return;
+            }
+            throw new ApiException(405, "Підтримуються лише GET і POST");
+        } catch (SettingsStoreException e) {
+            throw new ApiException(503, "Сховище налаштувань недоступне: " + e.getMessage());
+        } catch (IllegalArgumentException e) {
+            throw new ApiException(400, e.getMessage());
         }
     }
 
@@ -366,6 +402,12 @@ public final class SettingsApiServer implements AutoCloseable {
         private static ProfileResponse from(Settings settings) {
             return new ProfileResponse(settings.host(), settings.port(), settings.nickname(),
                     settings.username(), settings.realname());
+        }
+    }
+
+    public record KeyResponse(String host, int port) {
+        private static KeyResponse from(ProfileKey key) {
+            return new KeyResponse(key.host(), key.port());
         }
     }
 

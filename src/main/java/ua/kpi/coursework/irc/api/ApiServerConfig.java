@@ -31,6 +31,10 @@ public record ApiServerConfig(String host, int port, DatabaseConfig database,
         if (port < 0 || port > 65535) {
             throw new IllegalArgumentException("Порт API має бути від 0 до 65535");
         }
+        if (keyStore == null && !isLoopback(host)) {
+            throw new IllegalArgumentException(
+                    "Без HTTPS API можна прив'язати лише до localhost");
+        }
         if (keyStore != null) {
             Objects.requireNonNull(keyStorePassword, "keyStorePassword");
             if (keyStoreType == null || keyStoreType.isBlank()) {
@@ -44,7 +48,7 @@ public record ApiServerConfig(String host, int port, DatabaseConfig database,
     }
 
     public static ApiServerConfig fromEnvironment(Map<String, String> env) {
-        String host = env.getOrDefault("IRC_API_HOST", "0.0.0.0");
+        String host = env.getOrDefault("IRC_API_HOST", "127.0.0.1");
         int port = parsePort(env.getOrDefault("IRC_API_PORT", "8080"));
         DatabaseConfig database = new DatabaseConfig(
                 env.getOrDefault("IRC_DB_URL", "jdbc:postgresql://localhost:5432/irc"),
@@ -74,6 +78,13 @@ public record ApiServerConfig(String host, int port, DatabaseConfig database,
         SSLContext context = SSLContext.getInstance("TLS");
         context.init(managerFactory.getKeyManagers(), null, null);
         return context;
+    }
+
+    private static boolean isLoopback(String host) {
+        return "localhost".equalsIgnoreCase(host)
+                || "127.0.0.1".equals(host)
+                || "::1".equals(host)
+                || "[::1]".equals(host);
     }
 
     private static int parsePort(String raw) {

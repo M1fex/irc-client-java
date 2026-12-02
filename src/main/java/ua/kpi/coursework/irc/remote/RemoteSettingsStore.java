@@ -60,23 +60,28 @@ public final class RemoteSettingsStore implements SettingsStore {
 
     static RemoteSettingsStore open(ApiConfig config, TokenStore tokenStore, HttpClient http)
             throws SettingsStoreException {
-        String token;
-        try {
-            token = tokenStore.load().orElse(null);
-        } catch (IOException e) {
-            throw new SettingsStoreException(
-                    "Не вдалося прочитати токен інсталяції: " + e.getMessage(), e);
-        }
-        if (token == null) {
-            token = register(config, http);
+        try (InstallationLock ignored = InstallationLock.acquire(config.baseUri())) {
+            String token;
             try {
-                tokenStore.save(token);
+                token = tokenStore.load().orElse(null);
             } catch (IOException e) {
                 throw new SettingsStoreException(
-                        "Не вдалося зберегти токен інсталяції: " + e.getMessage(), e);
+                        "Не вдалося прочитати токен інсталяції: " + e.getMessage(), e);
             }
+            if (token == null) {
+                token = register(config, http);
+                try {
+                    tokenStore.save(token);
+                } catch (IOException e) {
+                    throw new SettingsStoreException(
+                            "Не вдалося зберегти токен інсталяції: " + e.getMessage(), e);
+                }
+            }
+            return new RemoteSettingsStore(config, http, token);
+        } catch (IOException e) {
+            throw new SettingsStoreException(
+                    "Не вдалося заблокувати першу реєстрацію інсталяції: " + e.getMessage(), e);
         }
-        return new RemoteSettingsStore(config, http, token);
     }
 
     @Override
@@ -91,6 +96,30 @@ public final class RemoteSettingsStore implements SettingsStore {
     public Optional<Settings> loadLastSelected(String owner) throws SettingsStoreException {
         JsonNode body = send("GET", "settings", null, true);
         return body == null ? Optional.empty() : Optional.of(toSettings(body));
+    }
+
+    @Override
+    public Optional<ProfileKey> lastSelectedKey(String owner) throws SettingsStoreException {
+        JsonNode body = send("GET", "selection", null, true);
+        if (body == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(new ProfileKey(owner,
+                    requiredText(body, "host"), requiredInt(body, "port")));
+        } catch (IllegalArgumentException e) {
+            throw new SettingsStoreException(
+                    "API повернув некоректний вибір сервера: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void rememberServer(ProfileKey key) throws SettingsStoreException {
+        Objects.requireNonNull(key, "key");
+        var body = json.createObjectNode();
+        body.put("host", key.host());
+        body.put("port", key.port());
+        sendRequired("POST", "selection", body.toString(), true);
     }
 
     @Override
@@ -169,7 +198,7 @@ public final class RemoteSettingsStore implements SettingsStore {
         }
         switch (method) {
             case "GET" -> builder.GET();
-            case "PATCH" -> builder.method(method, HttpRequest.BodyPublishers.ofString(body));
+            case "POST", "PATCH" -> builder.method(method, HttpRequest.BodyPublishers.ofString(body));
             default -> throw new IllegalArgumentException("Непідтримуваний метод: " + method);
         }
         HttpResponse<String> response = execute(http, builder.build());

@@ -9,6 +9,19 @@ public interface SettingsStore {
     /** @return останній вибраний профіль власника або {@link Optional#empty()} */
     Optional<Settings> loadLastSelected(String owner) throws SettingsStoreException;
 
+    /**
+     * @return ключ останнього явно вибраного сервера, навіть якщо профіль для
+     * нього ще не створено
+     */
+    default Optional<ProfileKey> lastSelectedKey(String owner) throws SettingsStoreException {
+        return loadLastSelected(owner).map(settings -> ProfileKey.of(owner, settings));
+    }
+
+    /** Запам'ятовує вибір сервера, не змінюючи даних профілю. */
+    default void rememberServer(ProfileKey key) throws SettingsStoreException {
+        // Сховища без окремого стану вибору можуть не підтримувати цю операцію.
+    }
+
     /** Створює профіль або повністю перезаписує значення для вказаного ключа. */
     Settings save(ProfileKey key, Settings settings) throws SettingsStoreException;
 

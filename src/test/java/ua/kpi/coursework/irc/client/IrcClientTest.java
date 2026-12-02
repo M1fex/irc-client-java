@@ -139,6 +139,75 @@ class IrcClientTest {
     }
 
     @Test
+    void reportsNicknameInUseDuringInitialRegistration() throws Exception {
+        ConnectionManager.getInstance().disconnect();
+        LinkedBlockingQueue<String> messages = new LinkedBlockingQueue<>();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(new Settings(
+                    "127.0.0.1", server.getLocalPort(), "alice", "alice_u", "Alice"));
+
+            try {
+                client.connect();
+                try (Socket accepted = server.accept()) {
+                    accepted.setSoTimeout(2000);
+                    BufferedReader serverInput = serverInput(accepted);
+                    assertEquals("NICK alice", serverInput.readLine());
+                    assertEquals("USER alice_u 0 * :Alice", serverInput.readLine());
+                    client.startReading(messages::add);
+
+                    sendServerReplies(accepted,
+                            ":server 433 * alice :Nickname is already in use\r\n");
+                    assertEquals("Нік зайнятий.", messages.poll(2, TimeUnit.SECONDS));
+                    assertFalse(client.isRegistered());
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void buildsCompositeTreeFromJoinNamesPartAndNickEvents() throws Exception {
+        ConnectionManager.getInstance().disconnect();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient();
+            client.setServer("127.0.0.1", server.getLocalPort());
+            client.setNickname("alice");
+
+            try {
+                client.connect();
+                try (Socket accepted = server.accept()) {
+                    accepted.setSoTimeout(2000);
+                    BufferedReader serverInput = serverInput(accepted);
+                    assertEquals("NICK alice", serverInput.readLine());
+                    assertEquals("USER student 0 * :IRC coursework", serverInput.readLine());
+
+                    sendServerReplies(accepted, ":server 001 alice :Welcome\r\n"
+                            + ":alice!u@h JOIN #coursework\r\n"
+                            + ":server 353 alice = #coursework :alice @bob\r\n"
+                            + ":carol!u@h JOIN #coursework\r\n"
+                            + ":bob!u@h NICK :robert\r\n"
+                            + ":carol!u@h PART #coursework :bye\r\n");
+                    client.readServerMessage();
+                    client.readServerMessage();
+                    client.readServerMessage();
+                    client.readServerMessage();
+                    client.readServerMessage();
+                    client.readServerMessage();
+
+                    assertEquals(List.of("#coursework"), client.getChannels());
+                    assertEquals(List.of("alice", "robert"), client.chatServer()
+                            .members("#coursework"));
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
     void joinsCourseworkChannelAfterRegistration() throws IOException {
         ConnectionManager.getInstance().disconnect();
 
@@ -165,6 +234,36 @@ class IrcClientTest {
                     byte[] joinMessage = "JOIN #coursework\r\n".getBytes(StandardCharsets.UTF_8);
                     assertArrayEquals(joinMessage,
                             accepted.getInputStream().readNBytes(joinMessage.length));
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void joinsAndPartsAnyValidChannel() throws IOException {
+        ConnectionManager.getInstance().disconnect();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient();
+            client.setServer("127.0.0.1", server.getLocalPort());
+
+            try {
+                client.connect();
+                try (Socket accepted = server.accept()) {
+                    accepted.setSoTimeout(2000);
+                    BufferedReader serverInput = serverInput(accepted);
+                    assertEquals("NICK student", serverInput.readLine());
+                    assertEquals("USER student 0 * :IRC coursework", serverInput.readLine());
+                    sendServerReplies(accepted, ":server 001 student :Welcome\r\n");
+                    client.readServerMessage();
+
+                    client.joinChannel("#other");
+                    assertEquals("JOIN #other", serverInput.readLine());
+
+                    client.partChannel("#other");
+                    assertEquals("PART #other", serverInput.readLine());
                 }
             } finally {
                 client.disconnect();
@@ -441,7 +540,7 @@ class IrcClientTest {
                     client.readServerMessage();
 
                     assertThrows(IllegalArgumentException.class,
-                            () -> client.sendChannelMessage("#unsupported", "Hello"));
+                            () -> client.sendChannelMessage("coursework", "Hello"));
                     assertThrows(IllegalArgumentException.class,
                             () -> client.sendChannelMessage("#coursework", ""));
                     assertThrows(IllegalArgumentException.class,
@@ -453,6 +552,13 @@ class IrcClientTest {
                             .getBytes(StandardCharsets.UTF_8);
                     assertArrayEquals(message,
                             accepted.getInputStream().readNBytes(message.length));
+
+                    client.sendChannelMessage("#other", "Hello other");
+
+                    byte[] other = "PRIVMSG #other :Hello other\r\n"
+                            .getBytes(StandardCharsets.UTF_8);
+                    assertArrayEquals(other,
+                            accepted.getInputStream().readNBytes(other.length));
                 }
             } finally {
                 client.disconnect();
@@ -594,7 +700,7 @@ class IrcClientTest {
                             messages.poll(2, TimeUnit.SECONDS));
                     assertEquals("Ви приєдналися до каналу #other.",
                             messages.poll(2, TimeUnit.SECONDS));
-                    List<String> joinedChannels = manager.getChannels();
+                    List<String> joinedChannels = client.getChannels();
                     assertEquals(List.of("#coursework", "#other"), joinedChannels);
 
                     accepted.getOutputStream().write((
@@ -604,7 +710,7 @@ class IrcClientTest {
                     accepted.getOutputStream().flush();
                     assertEquals("PONG :barrier", serverInput.readLine());
                     assertEquals(List.of("#coursework", "#other"), joinedChannels);
-                    assertEquals(List.of("#coursework"), manager.getChannels());
+                    assertEquals(List.of("#coursework"), client.getChannels());
 
                     accepted.getOutputStream().write((
                             ":alice!~student@127.0.0.1 PART #coursework :leaving\r\n"
@@ -612,12 +718,12 @@ class IrcClientTest {
                             .getBytes(StandardCharsets.UTF_8));
                     accepted.getOutputStream().flush();
                     assertEquals("PONG :barrier-2", serverInput.readLine());
-                    assertTrue(manager.getChannels().isEmpty());
+                    assertTrue(client.getChannels().isEmpty());
                 }
             } finally {
                 client.disconnect();
             }
-            assertTrue(manager.getChannels().isEmpty());
+            assertTrue(client.getChannels().isEmpty());
         }
     }
 

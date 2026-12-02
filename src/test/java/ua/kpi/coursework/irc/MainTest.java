@@ -125,9 +125,92 @@ class MainTest {
         LaunchOptions options = LaunchOptions.parse(
                 new String[]{"--host", "127.0.0.2", "--port", "7000"}, Map.of());
 
-        Settings effective = Main.resolveStartupSettings(store, options, "default");
+        Main.StartupResult startup = Main.resolveStartupSettings(store, options, "default");
 
-        assertEquals(other, effective);
+        assertEquals(other, startup.settings());
+    }
+
+    @Test
+    void cliParameterIsCompletedFromLastSelectedKey() throws Exception {
+        ProfileKey last = new ProfileKey("default", "127.0.0.9", 6663);
+        ProfileKey target = new ProfileKey("default", "127.0.0.9", 7000);
+        Settings stored = new Settings("127.0.0.9", 7000, "saved", "saved_u", "Saved");
+        SettingsStore store = new SettingsStore() {
+            @Override
+            public Optional<Settings> load(ProfileKey key) {
+                return key.equals(target) ? Optional.of(stored) : Optional.empty();
+            }
+
+            @Override
+            public Optional<Settings> loadLastSelected(String owner) {
+                return Optional.empty();
+            }
+
+            @Override
+            public Optional<ProfileKey> lastSelectedKey(String owner) {
+                return Optional.of(last);
+            }
+
+            @Override
+            public Settings save(ProfileKey key, Settings settings) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Settings update(ProfileKey key, SettingsChange change) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        LaunchOptions options = LaunchOptions.parse(new String[]{"--port", "7000"}, Map.of());
+
+        Main.StartupResult startup = Main.resolveStartupSettings(store, options, "default");
+
+        assertEquals(stored, startup.settings());
+    }
+
+    @Test
+    void startupWithoutProfileUsesDefaultsAndRemembersSelection() throws Exception {
+        java.util.List<ProfileKey> remembered = new java.util.ArrayList<>();
+        SettingsStore store = new SettingsStore() {
+            @Override
+            public Optional<Settings> load(ProfileKey key) {
+                return Optional.empty();
+            }
+
+            @Override
+            public Optional<Settings> loadLastSelected(String owner) {
+                return Optional.empty();
+            }
+
+            @Override
+            public Optional<ProfileKey> lastSelectedKey(String owner) {
+                return Optional.empty();
+            }
+
+            @Override
+            public void rememberServer(ProfileKey key) {
+                remembered.add(key);
+            }
+
+            @Override
+            public Settings save(ProfileKey key, Settings settings) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Settings update(ProfileKey key, SettingsChange change) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        LaunchOptions options = LaunchOptions.parse(
+                new String[]{"--host", "127.0.0.8", "--port", "7001"}, Map.of());
+
+        Main.StartupResult startup = Main.resolveStartupSettings(store, options, "default");
+
+        assertEquals("127.0.0.8", startup.settings().host());
+        assertEquals("student", startup.settings().nickname());
+        assertEquals(java.util.List.of(new ProfileKey("default", "127.0.0.8", 7001)),
+                remembered);
     }
 
     @Test

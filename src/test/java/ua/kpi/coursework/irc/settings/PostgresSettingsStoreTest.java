@@ -160,12 +160,19 @@ class PostgresSettingsStoreTest {
         ProfileKey second = key("dave", "b.example.org", 6697);
         store.save(first, new Settings("a.example.org", 6667, "dave", "dave", "Dave"));
         store.save(second, new Settings("b.example.org", 6697, "dave", "dave", "Dave B"));
+        store.rememberServer(second);
 
         assertEquals("b.example.org",
                 store.loadLastSelected("dave").orElseThrow().host());
+        assertEquals(Optional.of(second), store.lastSelectedKey("dave"));
 
         store.update(first, SettingsChange.nickname("dave2"));
 
+        assertEquals("b.example.org",
+                store.loadLastSelected("dave").orElseThrow().host());
+        assertEquals(Optional.of(second), store.lastSelectedKey("dave"));
+
+        store.rememberServer(first);
         assertEquals("a.example.org",
                 store.loadLastSelected("dave").orElseThrow().host());
     }
@@ -202,6 +209,34 @@ class PostgresSettingsStoreTest {
     }
 
     @Test
+    void migratesNamedLegacyProfilesAndReportsDefaultDuplicatesIdempotently() throws Exception {
+        // Схема вже існує; імітуємо базу після попередньої версії застосунку.
+        PostgresSettingsStore store = store();
+        createLegacySettingsTable();
+        insertLegacyProfile("legacy-alice", "a.example.org", 6667, "alice-legacy");
+        insertLegacyProfile("legacy-bob", "a.example.org", 6667, "bob-legacy");
+        insertDefaultDuplicate("legacy-alice", "a.example.org", 6667, "alice-legacy");
+        resetMigrationVersion();
+
+        PostgresSettingsStore reopened = store();
+
+        assertEquals(Optional.of("alice-legacy"),
+                reopened.load(key("legacy-alice", "a.example.org", 6667))
+                        .map(Settings::nickname));
+        assertEquals(Optional.of("bob-legacy"),
+                reopened.load(key("legacy-bob", "a.example.org", 6667))
+                        .map(Settings::nickname));
+        int auditRows = countAudit("default_duplicate");
+        assertTrue(auditRows >= 1);
+
+        // Повторний запуск не дублює ні профілі, ні записи аудиту.
+        store();
+        assertEquals(1, countRows("legacy-alice", "a.example.org", 6667));
+        assertEquals(1, countRows("legacy-bob", "a.example.org", 6667));
+        assertEquals(auditRows, countAudit("default_duplicate"));
+    }
+
+    @Test
     void openFailsWithStoreExceptionWhenServerIsUnreachable() {
         DatabaseConfig unreachable = new DatabaseConfig(
                 "jdbc:postgresql://127.0.0.1:1/irc", "postgres", "postgres");
@@ -231,6 +266,74 @@ class PostgresSettingsStoreTest {
                 PostgresInstallationStore.hash(installation.token())));
         assertNotEquals(installation.token(),
                 tokenHash(installation.ownerId()));
+    }
+
+    private static void createLegacySettingsTable() throws SQLException {
+        try (Connection connection = DriverManager.getConnection(jdbcUrl, user, password);
+             PreparedStatement statement = connection.prepareStatement("""
+                     CREATE TABLE IF NOT EXISTS settings (
+                         profile TEXT PRIMARY KEY,
+                         host TEXT NOT NULL,
+                         port INTEGER NOT NULL,
+                         nickname TEXT NOT NULL,
+                         username TEXT NOT NULL,
+                         realname TEXT NOT NULL,
+                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                     )
+                     """)) {
+            statement.executeUpdate();
+        }
+    }
+
+    private static void insertLegacyProfile(String profile, String host, int port, String nick)
+            throws SQLException {
+        try (Connection connection = DriverManager.getConnection(jdbcUrl, user, password);
+             PreparedStatement statement = connection.prepareStatement("""
+                     INSERT INTO settings (profile, host, port, nickname, username, realname)
+                     VALUES (?, ?, ?, ?, 'legacy-user', 'Legacy')
+                     ON CONFLICT (profile) DO UPDATE SET nickname = EXCLUDED.nickname
+                     """)) {
+            statement.setString(1, profile);
+            statement.setString(2, host);
+            statement.setInt(3, port);
+            statement.setString(4, nick);
+            statement.executeUpdate();
+        }
+    }
+
+    private static void insertDefaultDuplicate(String profile, String host, int port, String nick)
+            throws SQLException {
+        try (Connection connection = DriverManager.getConnection(jdbcUrl, user, password);
+             PreparedStatement statement = connection.prepareStatement("""
+                     INSERT INTO irc_profiles
+                         (owner_id, host, port, nickname, username, realname)
+                     SELECT 'default', host, port, nickname, username, realname
+                     FROM settings WHERE profile = ?
+                     ON CONFLICT (owner_id, host, port) DO NOTHING
+                     """)) {
+            statement.setString(1, profile);
+            statement.executeUpdate();
+        }
+    }
+
+    private static void resetMigrationVersion() throws SQLException {
+        try (Connection connection = DriverManager.getConnection(jdbcUrl, user, password);
+             PreparedStatement statement = connection.prepareStatement(
+                     "DELETE FROM irc_schema_migrations WHERE version = 1")) {
+            statement.executeUpdate();
+        }
+    }
+
+    private static int countAudit(String code) throws SQLException {
+        try (Connection connection = DriverManager.getConnection(jdbcUrl, user, password);
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT count(*) FROM irc_migration_audit WHERE code = ?")) {
+            statement.setString(1, code);
+            try (ResultSet rows = statement.executeQuery()) {
+                rows.next();
+                return rows.getInt(1);
+            }
+        }
     }
 
     private static int countRows(String owner, String host, int port) throws SQLException {

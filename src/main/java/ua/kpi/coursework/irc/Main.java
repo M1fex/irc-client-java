@@ -59,17 +59,18 @@ public class Main {
         MessageOutput output = uiFactory.createOutput();
 
         String owner = options.profile();
-        Settings effective = Settings.defaults();
+        StartupResult startup = new StartupResult(options.applyTo(Settings.defaults()), null);
         if (store != null) {
             try {
-                effective = resolveStartupSettings(store, options, owner);
+                startup = resolveStartupSettings(store, options, owner);
             } catch (SettingsStoreException e) {
                 output.writeLine("Не вдалося завантажити збережені налаштування: " + e.getMessage());
-                effective = options.applyTo(Settings.defaults());
             }
-        } else {
-            effective = options.applyTo(Settings.defaults());
         }
+        if (startup.warning() != null && !startup.warning().isBlank()) {
+            output.writeLine("Увага: " + startup.warning());
+        }
+        Settings effective = startup.settings();
 
         IrcClient client = new IrcClient(effective);
         ProfileKey key = ProfileKey.of(owner, effective);
@@ -78,6 +79,7 @@ public class Main {
         if (settingsSaver != null) {
             client.setSettingsChangeListener(change ->
                     settingsSaver.save(change, "Нік збережено в профілі."));
+            client.setDisconnectListener(settingsSaver::endSession);
         }
         ConsoleCommandHandler handler = new ConsoleCommandHandler(client, output, settingsSaver);
 
@@ -99,26 +101,38 @@ public class Main {
         }
     }
 
-    /**
-     * Враховує пріоритет defaults < останній профіль < CLI. Якщо CLI вибирає
-     * інший IRC-сервер, завантажується саме профіль цього сервера.
-     */
-    static Settings resolveStartupSettings(SettingsStore store, LaunchOptions options,
-                                           String owner) throws SettingsStoreException {
-        Optional<Settings> last = store.loadLastSelected(owner);
-        Settings effective = options.applyTo(last.orElse(Settings.defaults()));
-        ProfileKey target = ProfileKey.of(owner, effective);
-        ProfileKey lastKey = last.map(settings -> ProfileKey.of(owner, settings)).orElse(null);
+    record StartupResult(Settings settings, String warning) {
+    }
 
-        if (!target.equals(lastKey)) {
-            Optional<Settings> selected = store.load(target);
-            if (selected.isPresent()) {
-                effective = options.applyTo(selected.get());
-            } else if (last.isPresent()) {
-                effective = options.applyTo(Settings.defaults());
+    /**
+     * Враховує пріоритет defaults < останній вибраний сервер < CLI. Адреса й
+     * порт обчислюються один раз; якщо профілю для цієї пари немає, беруться
+     * початкові значення, а вибір сервера зберігається окремо.
+     */
+    static StartupResult resolveStartupSettings(SettingsStore store, LaunchOptions options,
+                                                 String owner) throws SettingsStoreException {
+        Optional<ProfileKey> lastKey = store.lastSelectedKey(owner);
+        String host = options.host() != null
+                ? options.host()
+                : lastKey.map(ProfileKey::host).orElse(Settings.DEFAULT_HOST);
+        int port = options.port() != null
+                ? options.port()
+                : lastKey.map(ProfileKey::port).orElse(Settings.DEFAULT_PORT);
+        ProfileKey target = new ProfileKey(owner, host, port);
+
+        Optional<Settings> profile = store.load(target);
+        Settings base = profile.orElseGet(() -> Settings.defaults().withServer(host, port));
+        Settings effective = options.applyTo(base);
+
+        String warning = null;
+        if (!lastKey.equals(Optional.of(target))) {
+            try {
+                store.rememberServer(target);
+            } catch (SettingsStoreException e) {
+                warning = "Не вдалося зберегти вибір сервера: " + e.getMessage();
             }
         }
-        return effective;
+        return new StartupResult(effective, warning);
     }
 
     private static SettingsStore openStore(LaunchOptions options) {
@@ -126,7 +140,10 @@ public class Main {
         if (apiUri.isPresent()) {
             try {
                 ApiConfig api = new ApiConfig(apiUri.get(), Duration.ofSeconds(10));
-                return RemoteSettingsStore.open(api, DefaultTokenStore.create());
+                return RemoteSettingsStore.open(api, DefaultTokenStore.create(api.baseUri()));
+            } catch (IllegalArgumentException e) {
+                System.err.println("Некоректна адреса API: " + e.getMessage());
+                return null;
             } catch (SettingsAccessException e) {
                 System.err.println("Доступ до збережених налаштувань відхилено: " + e.getMessage());
                 return null;

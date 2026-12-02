@@ -40,12 +40,8 @@ public final class PostgresSettingsStore implements SettingsStore {
 
     private static final String SELECT_ONE_FOR_UPDATE = SELECT_ONE + " FOR UPDATE";
 
-    private static final String SELECT_LAST_SELECTED = """
-            SELECT p.host, p.port, p.nickname, p.username, p.realname
-            FROM irc_owner_state s
-            JOIN irc_profiles p
-              ON p.owner_id = s.owner_id AND p.host = s.last_host AND p.port = s.last_port
-            WHERE s.owner_id = ?
+    private static final String SELECT_LAST_KEY = """
+            SELECT last_host, last_port FROM irc_owner_state WHERE owner_id = ?
             """;
 
     private static final String SELECT_MOST_RECENT = """
@@ -106,12 +102,54 @@ public final class PostgresSettingsStore implements SettingsStore {
     }
 
     @Override
+    public Optional<ProfileKey> lastSelectedKey(String owner) throws SettingsStoreException {
+        requireOwner(owner);
+        try (Connection connection = connect();
+             PreparedStatement statement = connection.prepareStatement(SELECT_LAST_KEY)) {
+            statement.setString(1, owner);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    return Optional.empty();
+                }
+                return Optional.of(new ProfileKey(
+                        owner, rows.getString("last_host"), rows.getInt("last_port")));
+            }
+        } catch (SQLException e) {
+            throw new SettingsStoreException(
+                    "Не вдалося прочитати вибраний сервер власника '" + owner + "': "
+                            + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void rememberServer(ProfileKey key) throws SettingsStoreException {
+        Objects.requireNonNull(key, "key");
+        try (Connection connection = connect();
+             PreparedStatement statement = connection.prepareStatement(UPSERT_OWNER_STATE)) {
+            statement.setString(1, key.owner());
+            statement.setString(2, key.host());
+            statement.setInt(3, key.port());
+            statement.executeUpdate();
+        } catch (SQLException e) {
+            throw new SettingsStoreException(
+                    "Не вдалося запам'ятати сервер " + key + ": " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public Optional<Settings> loadLastSelected(String owner) throws SettingsStoreException {
         requireOwner(owner);
         try (Connection connection = connect()) {
-            Optional<Settings> selected = loadLastSelected(connection, owner);
-            if (selected.isPresent()) {
-                return selected;
+            Optional<ProfileKey> selectedKey = lastSelectedKey(connection, owner);
+            if (selectedKey.isPresent()) {
+                try (PreparedStatement statement = connection.prepareStatement(SELECT_ONE)) {
+                    bindKey(statement, 1, selectedKey.get());
+                    try (ResultSet rows = statement.executeQuery()) {
+                        return rows.next()
+                                ? Optional.of(readSettings(rows, selectedKey.get()))
+                                : Optional.empty();
+                    }
+                }
             }
             try (PreparedStatement statement = connection.prepareStatement(SELECT_MOST_RECENT)) {
                 statement.setString(1, owner);
@@ -142,7 +180,6 @@ public final class PostgresSettingsStore implements SettingsStore {
             connection.setAutoCommit(false);
             try {
                 upsertProfile(connection, key, settings);
-                rememberServer(connection, key);
                 connection.commit();
                 return settings;
             } catch (SQLException | RuntimeException e) {
@@ -198,7 +235,6 @@ public final class PostgresSettingsStore implements SettingsStore {
                         change.realname() != null ? change.realname() : current.realname());
 
                 updateChangedFields(connection, key, change);
-                rememberServer(connection, key);
                 connection.commit();
                 return updated;
             } catch (SQLException | RuntimeException e) {
@@ -214,16 +250,16 @@ public final class PostgresSettingsStore implements SettingsStore {
         }
     }
 
-    private Optional<Settings> loadLastSelected(Connection connection, String owner)
+    private Optional<ProfileKey> lastSelectedKey(Connection connection, String owner)
             throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(SELECT_LAST_SELECTED)) {
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_LAST_KEY)) {
             statement.setString(1, owner);
             try (ResultSet rows = statement.executeQuery()) {
                 if (!rows.next()) {
                     return Optional.empty();
                 }
-                return Optional.of(readSettings(rows, new ProfileKey(
-                        owner, rows.getString("host"), rows.getInt("port"))));
+                return Optional.of(new ProfileKey(
+                        owner, rows.getString("last_host"), rows.getInt("last_port")));
             }
         }
     }
@@ -235,15 +271,6 @@ public final class PostgresSettingsStore implements SettingsStore {
             statement.setString(4, settings.nickname());
             statement.setString(5, settings.username());
             statement.setString(6, settings.realname());
-            statement.executeUpdate();
-        }
-    }
-
-    private void rememberServer(Connection connection, ProfileKey key) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(UPSERT_OWNER_STATE)) {
-            statement.setString(1, key.owner());
-            statement.setString(2, key.host());
-            statement.setInt(3, key.port());
             statement.executeUpdate();
         }
     }

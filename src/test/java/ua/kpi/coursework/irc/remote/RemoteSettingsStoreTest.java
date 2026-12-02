@@ -13,6 +13,11 @@ import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -89,6 +94,49 @@ class RemoteSettingsStoreTest {
     }
 
     @Test
+    void selectionIsSentSeparatelyFromProfilePatch() throws Exception {
+        try (FakeApi api = new FakeApi()) {
+            RemoteSettingsStore store = new RemoteSettingsStore(
+                    api.config(), HttpClient.newHttpClient(), TOKEN);
+            ProfileKey selected = new ProfileKey("owner", "other.example.org", 7001);
+
+            store.rememberServer(selected);
+
+            assertEquals(Optional.of(selected), store.lastSelectedKey("owner"));
+            assertEquals("other.example.org", api.selectedHost);
+            assertEquals(7001, api.selectedPort);
+        }
+    }
+
+    @Test
+    void concurrentFirstOpenRegistersOnlyOneInstallation() throws Exception {
+        try (FakeApi api = new FakeApi()) {
+            InMemoryTokenStore tokens = new InMemoryTokenStore();
+            HttpClient http = HttpClient.newHttpClient();
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            CountDownLatch start = new CountDownLatch(1);
+            try {
+                Future<?> first = executor.submit(() -> open(api, tokens, http, start));
+                Future<?> second = executor.submit(() -> open(api, tokens, http, start));
+                start.countDown();
+                first.get(10, TimeUnit.SECONDS);
+                second.get(10, TimeUnit.SECONDS);
+            } finally {
+                executor.shutdownNow();
+            }
+
+            assertEquals(1, api.installations.get());
+            assertEquals(Optional.of(TOKEN), tokens.load());
+        }
+    }
+
+    private static RemoteSettingsStore open(FakeApi api, InMemoryTokenStore tokens, HttpClient http,
+                                            CountDownLatch start) throws Exception {
+        start.await();
+        return RemoteSettingsStore.open(api.config(), tokens, http);
+    }
+
+    @Test
     void serverErrorIsReportedWithoutLosingMessage() throws Exception {
         try (FakeApi api = new FakeApi()) {
             api.profileStatus = 503;
@@ -131,11 +179,14 @@ class RemoteSettingsStoreTest {
         private volatile int profileStatus = 200;
         private volatile boolean rejectToken;
         private volatile String error = "error";
+        private volatile String selectedHost = "irc.example.org";
+        private volatile int selectedPort = 7000;
 
         private FakeApi() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/installations", this::installations);
             server.createContext("/settings", this::settings);
+            server.createContext("/selection", this::selection);
             server.start();
         }
 
@@ -181,6 +232,22 @@ class RemoteSettingsStoreTest {
                 return;
             }
             respond(exchange, 200, json.writeValueAsString(profile(profile)));
+        }
+
+        private void selection(HttpExchange exchange) throws IOException {
+            if (rejectToken || !("Bearer " + TOKEN).equals(
+                    exchange.getRequestHeaders().getFirst("Authorization"))) {
+                respond(exchange, 401, "{\"error\":\"token rejected\"}");
+                return;
+            }
+            if ("POST".equals(exchange.getRequestMethod())) {
+                JsonNode body = json.readTree(exchange.getRequestBody().readAllBytes());
+                selectedHost = body.get("host").asText();
+                selectedPort = body.get("port").asInt();
+            }
+            respond(exchange, 200, json.createObjectNode()
+                    .put("host", selectedHost)
+                    .put("port", selectedPort).toString());
         }
 
         private static java.util.Map<String, Object> profile(Settings settings) {

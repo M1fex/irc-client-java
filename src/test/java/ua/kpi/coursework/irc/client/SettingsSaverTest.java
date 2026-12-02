@@ -14,6 +14,7 @@ import ua.kpi.coursework.irc.settings.SettingsStore;
 import ua.kpi.coursework.irc.settings.SettingsStoreException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SettingsSaverTest {
@@ -120,17 +121,94 @@ class SettingsSaverTest {
         }
     }
 
+    @Test
+    void selectServerLoadsExistingProfileAndRemembersSelection() {
+        ProfileKey target = new ProfileKey("alice", "other.example.org", 7000);
+        Settings saved = new Settings("other.example.org", 7000, "bob", "bob_u", "Bob");
+        RecordingStore store = new RecordingStore() {
+            @Override
+            public Optional<Settings> load(ProfileKey key) {
+                return key.equals(target) ? Optional.of(saved) : Optional.empty();
+            }
+        };
+        List<String> messages = new CopyOnWriteArrayList<>();
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
+
+        try {
+            SettingsSaver.Selection selection = saver.selectServer(
+                    "other.example.org", 7000, Duration.ofSeconds(2));
+
+            assertEquals(saved, selection.settings());
+            assertTrue(selection.profileFound());
+            assertTrue(selection.selectionSaved());
+            assertEquals(List.of(target), store.remembered);
+            assertEquals(target, saver.key());
+        } finally {
+            saver.close();
+        }
+    }
+
+    @Test
+    void selectServerUsesDefaultsWhenProfileIsMissing() {
+        RecordingStore store = new RecordingStore();
+        List<String> messages = new CopyOnWriteArrayList<>();
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
+
+        try {
+            SettingsSaver.Selection selection = saver.selectServer(
+                    "new.example.org", 7001, Duration.ofSeconds(2));
+
+            assertEquals(new Settings("new.example.org", 7001,
+                    Settings.DEFAULT_NICKNAME, Settings.DEFAULT_USERNAME,
+                    Settings.DEFAULT_REALNAME), selection.settings());
+            assertFalse(selection.profileFound());
+            assertTrue(selection.selectionSaved());
+        } finally {
+            saver.close();
+        }
+    }
+
+    @Test
+    void selectServerReportsFailureAndKeepsWorking() {
+        RecordingStore store = new RecordingStore() {
+            @Override
+            public Optional<Settings> load(ProfileKey key) throws SettingsStoreException {
+                throw new SettingsStoreException("api is down");
+            }
+        };
+        List<String> messages = new CopyOnWriteArrayList<>();
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
+
+        try {
+            SettingsSaver.Selection selection = saver.selectServer(
+                    "other.example.org", 7000, Duration.ofSeconds(2));
+
+            assertEquals("other.example.org", selection.settings().host());
+            assertFalse(selection.profileFound());
+            assertFalse(selection.selectionSaved());
+            assertTrue(selection.warning().contains("api is down"));
+        } finally {
+            saver.close();
+        }
+    }
+
     private record Change(ProfileKey key, SettingsChange change) {
     }
 
     private static class RecordingStore implements SettingsStore {
         private final List<Change> changes = new CopyOnWriteArrayList<>();
+        private final List<ProfileKey> remembered = new CopyOnWriteArrayList<>();
         private volatile Settings current = Settings.defaults();
         private volatile ProfileKey currentKey = KEY;
 
         @Override
-        public Optional<Settings> load(ProfileKey key) {
+        public Optional<Settings> load(ProfileKey key) throws SettingsStoreException {
             return key.equals(currentKey) ? Optional.of(current) : Optional.empty();
+        }
+
+        @Override
+        public void rememberServer(ProfileKey key) {
+            remembered.add(key);
         }
 
         @Override

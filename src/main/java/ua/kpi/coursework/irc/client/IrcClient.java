@@ -9,6 +9,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
+import ua.kpi.coursework.irc.chat.ChatChannel;
+import ua.kpi.coursework.irc.chat.ChatServer;
 import ua.kpi.coursework.irc.protocol.IrcMessage;
 import ua.kpi.coursework.irc.protocol.IrcMessageBuilder;
 import ua.kpi.coursework.irc.settings.Settings;
@@ -16,7 +18,7 @@ import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.transport.ConnectionManager;
 import ua.kpi.coursework.irc.ui.MessageOutput;
 
-public class IrcClient {
+public class IrcClient extends IncomingProcessor {
     private final long infoTimeoutMillis;
 
     private volatile Settings settings = Settings.defaults();
@@ -24,16 +26,19 @@ public class IrcClient {
     private volatile String registeredNickname;
     private volatile MessageOutput output;
     private volatile Consumer<SettingsChange> settingsChangeListener = change -> { };
+    private volatile Runnable disconnectListener = () -> { };
     private Thread readerThread;
 
+    private final ChatServer chat = new ChatServer("irc");
     private final Object infoLock = new Object();
     private ChannelInfoRequest activeInfoRequest;
     private ScheduledFuture<?> activeInfoTimeout;
-    private final ScheduledExecutorService infoScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread thread = new Thread(r, "irc-info-timeout");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private final ScheduledExecutorService infoScheduler =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "irc-info-timeout");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     public IrcClient() {
         this(Settings.defaults(), 3000L);
@@ -52,15 +57,14 @@ public class IrcClient {
         this.infoTimeoutMillis = infoTimeoutMillis;
     }
 
-    /** Замінює активні налаштування, наприклад після завантаження профілю або зміни прапорців запуску. */
+    /** Замінює активні налаштування, наприклад після завантаження профілю. */
     public synchronized void applySettings(Settings settings) {
         this.settings = Objects.requireNonNull(settings, "settings");
     }
 
     /**
      * Застосовує профіль вибраного сервера, лише якщо користувач не змінив
-     * налаштування, доки тривав запис. Так пізніша команда {@code /nick} не
-     * перетирається відповіддю сховища на попередню команду {@code /server}.
+     * налаштування, доки тривав запис.
      */
     public synchronized void applySettingsIfCurrent(Settings expected, Settings updated) {
         if (settings.equals(expected)) {
@@ -77,6 +81,11 @@ public class IrcClient {
         this.settingsChangeListener = Objects.requireNonNull(listener, "listener");
     }
 
+    /** Повідомляє про закриття з'єднання, зокрема через обрив зв'язку. */
+    public void setDisconnectListener(Runnable listener) {
+        this.disconnectListener = Objects.requireNonNull(listener, "listener");
+    }
+
     public synchronized void setServer(String host, int port) {
         settings = settings.withServer(host, port);
     }
@@ -87,6 +96,11 @@ public class IrcClient {
 
     public synchronized void setUser(String username, String realname) {
         settings = settings.withUser(username, realname);
+    }
+
+    /** @return Composite-дерево каналів і учасників поточного сеансу */
+    public ChatServer chatServer() {
+        return chat;
     }
 
     public void requestNicknameChange(String nickname) throws IOException {
@@ -104,6 +118,7 @@ public class IrcClient {
     public void connect() throws IOException {
         registered = false;
         registeredNickname = null;
+        chat.clearChannels();
 
         Settings current = settings;
         byte[] nicknameMessage = new IrcMessageBuilder("NICK")
@@ -143,6 +158,12 @@ public class IrcClient {
             clearActiveInfoRequest(null);
             registered = false;
             registeredNickname = null;
+            chat.clearChannels();
+            try {
+                disconnectListener.run();
+            } catch (RuntimeException ignored) {
+                // Слухач не повинен заважати закриттю з'єднання.
+            }
             if (currentReader != null && currentReader != Thread.currentThread()) {
                 try {
                     currentReader.join();
@@ -162,9 +183,7 @@ public class IrcClient {
     }
 
     public void joinChannel(String channel) throws IOException {
-        if (!"#coursework".equals(channel)) {
-            throw new IllegalArgumentException("Підтримується лише канал #coursework.");
-        }
+        validateChannelName(channel);
         if (!isRegistered()) {
             throw new IllegalStateException("IRC-реєстрацію ще не підтверджено.");
         }
@@ -176,9 +195,7 @@ public class IrcClient {
     }
 
     public void partChannel(String channel) throws IOException {
-        if (!"#coursework".equals(channel)) {
-            throw new IllegalArgumentException("Підтримується лише канал #coursework.");
-        }
+        validateChannelName(channel);
         if (!isRegistered()) {
             throw new IllegalStateException("IRC-реєстрацію ще не підтверджено.");
         }
@@ -190,7 +207,7 @@ public class IrcClient {
     }
 
     public List<String> getChannels() {
-        return ConnectionManager.getInstance().getChannels();
+        return chat.channelNames();
     }
 
     public void getChannelInfo(String channel) throws IOException {
@@ -224,27 +241,8 @@ public class IrcClient {
         }
     }
 
-    private void clearActiveInfoRequest(ChannelInfoRequest expected) {
-        synchronized (infoLock) {
-            if (expected != null && activeInfoRequest != expected) {
-                return;
-            }
-            clearActiveInfoRequestLocked();
-        }
-    }
-
-    private void clearActiveInfoRequestLocked() {
-        if (activeInfoTimeout != null) {
-            activeInfoTimeout.cancel(false);
-        }
-        activeInfoTimeout = null;
-        activeInfoRequest = null;
-    }
-
     public void sendChannelMessage(String channel, String text) throws IOException {
-        if (!"#coursework".equals(channel)) {
-            throw new IllegalArgumentException("Підтримується лише канал #coursework.");
-        }
+        validateChannelName(channel);
         if (!isRegistered()) {
             throw new IllegalStateException("IRC-реєстрацію ще не підтверджено.");
         }
@@ -295,86 +293,151 @@ public class IrcClient {
             disconnect();
             return;
         }
+        process(IrcMessage.parse(line));
+    }
 
-        IrcMessage message = IrcMessage.parse(line);
+    @Override
+    protected void handlePing(IrcMessage message) {
+        if (message.params().isEmpty()) {
+            return;
+        }
+        String token = message.params().get(0);
+        if (token.isEmpty()) {
+            return;
+        }
+        try {
+            ConnectionManager.getInstance().send(
+                    new IrcMessageBuilder("PONG").trailing(token).build());
+        } catch (IOException e) {
+            try {
+                disconnect();
+            } catch (IOException closeException) {
+                e.addSuppressed(closeException);
+            }
+        }
+    }
+
+    @Override
+    protected void handleTextCommand(IrcMessage message) {
+        switch (message.command()) {
+            case "NICK" -> handleNicknameEvent(message);
+            case "JOIN" -> handleJoinEvent(message);
+            case "PART" -> handlePartEvent(message);
+            case "QUIT" -> handleQuitEvent(message);
+            case "KICK" -> handleKickEvent(message);
+            case "PRIVMSG" -> handlePrivateMessage(message);
+            default -> {
+                // Інші текстові команди цього клієнта не змінюють стан.
+            }
+        }
+    }
+
+    @Override
+    protected void handleNumericReply(IrcMessage message) {
+        switch (message.command()) {
+            case "001" -> {
+                if (!registered) {
+                    if (!message.params().isEmpty()) {
+                        registeredNickname = message.params().get(0);
+                    }
+                    registered = true;
+                    writeLine("IRC-реєстрацію підтверджено.");
+                }
+                return;
+            }
+            case "433" -> {
+                writeLine("Нік зайнятий.");
+                return;
+            }
+            case "353" -> {
+                if (message.params().size() >= 4) {
+                    chat.addMembers(message.params().get(2), message.params().get(3));
+                }
+            }
+            default -> {
+                // Нижче обробляються відповіді активного запиту /info.
+            }
+        }
         handleChannelInfoReply(message);
-        if (message.command().equals("PING")) {
-            if (message.params().isEmpty()) {
-                return;
-            }
+    }
 
-            String token = message.params().get(0);
-            if (token.isEmpty()) {
-                return;
-            }
-
-            byte[] pong = new IrcMessageBuilder("PONG").trailing(token).build();
-            connectionManager.send(pong);
+    private void handleNicknameEvent(IrcMessage message) {
+        if (message.params().isEmpty()) {
             return;
         }
-
-        if (message.command().equals("001")) {
-            if (!registered) {
-                if (!message.params().isEmpty()) {
-                    registeredNickname = message.params().get(0);
-                }
-                registered = true;
-                MessageOutput currentOutput = output;
-                if (currentOutput != null) {
-                    currentOutput.writeLine("IRC-реєстрацію підтверджено.");
-                }
-            }
+        String nickname = message.params().get(0);
+        if (nickname.isBlank() || nickname.chars().anyMatch(Character::isWhitespace)) {
             return;
         }
-
-        if (message.command().equals("433") && registered) {
-            MessageOutput currentOutput = output;
-            if (currentOutput != null) {
-                currentOutput.writeLine("Нік зайнятий.");
+        if (isOwnEvent(message)) {
+            String oldNickname = registeredNickname;
+            settings = settings.withNickname(nickname);
+            registeredNickname = nickname;
+            if (oldNickname != null) {
+                chat.renameMember(oldNickname, nickname);
             }
+            settingsChangeListener.accept(SettingsChange.nickname(nickname));
+            writeLine("Нік змінено на " + nickname + ".");
+        } else if (isUserEvent(message)) {
+            chat.renameMember(nicknameFromPrefix(message.prefix()), nickname);
+        }
+    }
+
+    private void handleJoinEvent(IrcMessage message) {
+        if (message.params().isEmpty()) {
             return;
         }
-
-        if (message.command().equals("NICK") && isOwnEvent(message) && !message.params().isEmpty()) {
-            String nickname = message.params().get(0);
-            if (!nickname.isBlank() && nickname.chars().noneMatch(Character::isWhitespace)) {
-                settings = settings.withNickname(nickname);
-                registeredNickname = nickname;
-                settingsChangeListener.accept(SettingsChange.nickname(nickname));
-                MessageOutput currentOutput = output;
-                if (currentOutput != null) {
-                    currentOutput.writeLine("Нік змінено на " + nickname + ".");
-                }
+        String channel = message.params().get(0);
+        if (isOwnEvent(message)) {
+            chat.joinChannel(channel);
+            if (registeredNickname != null) {
+                chat.addMember(channel, registeredNickname);
             }
+            writeLine("Ви приєдналися до каналу " + channel + ".");
+        } else if (isUserEvent(message)) {
+            chat.addMember(channel, nicknameFromPrefix(message.prefix()));
+        }
+    }
+
+    private void handlePartEvent(IrcMessage message) {
+        if (message.params().isEmpty()) {
             return;
         }
-
-        if (message.command().equals("JOIN") && isOwnEvent(message) && !message.params().isEmpty()) {
-            String channel = message.params().get(0);
-            connectionManager.addChannel(channel);
-            MessageOutput currentOutput = output;
-            if (currentOutput != null) {
-                currentOutput.writeLine("Ви приєдналися до каналу " + channel + ".");
-            }
+        String channel = message.params().get(0);
+        if (isOwnEvent(message)) {
+            chat.partChannel(channel);
+        } else if (isUserEvent(message)) {
+            chat.removeMember(channel, nicknameFromPrefix(message.prefix()));
         }
+    }
 
-        if (message.command().equals("PART") && isOwnEvent(message) && !message.params().isEmpty()) {
-            connectionManager.removeChannel(message.params().get(0));
+    private void handleQuitEvent(IrcMessage message) {
+        if (isUserEvent(message)) {
+            chat.removeMemberEverywhere(nicknameFromPrefix(message.prefix()));
         }
+    }
 
-        if (message.command().equals("PRIVMSG")
-                && message.prefix() != null
-                && message.params().size() >= 2) {
-            int nicknameEnd = message.prefix().indexOf('!');
-            String nickname = nicknameEnd >= 0
-                    ? message.prefix().substring(0, nicknameEnd)
-                    : message.prefix();
-            MessageOutput currentOutput = output;
-            if (currentOutput != null) {
-                currentOutput.writeLine("[" + message.params().get(0) + "] " + nickname + ": "
-                        + message.params().get(1));
-            }
+    private void handleKickEvent(IrcMessage message) {
+        if (message.params().size() < 2) {
+            return;
         }
+        String channel = message.params().get(0);
+        String target = message.params().get(1);
+        if (registeredNickname != null
+                && registeredNickname.equalsIgnoreCase(target)) {
+            chat.partChannel(channel);
+        } else {
+            chat.removeMember(channel, target);
+        }
+    }
+
+    private void handlePrivateMessage(IrcMessage message) {
+        if (message.prefix() == null || message.params().size() < 2) {
+            return;
+        }
+        String nickname = nicknameFromPrefix(message.prefix());
+        writeLine("[" + message.params().get(0) + "] " + nickname + ": "
+                + message.params().get(1));
     }
 
     private void handleChannelInfoReply(IrcMessage message) {
@@ -429,10 +492,7 @@ public class IrcClient {
         }
 
         if (summaryToPrint != null) {
-            MessageOutput currentOutput = output;
-            if (currentOutput != null) {
-                currentOutput.writeLine(summaryToPrint);
-            }
+            writeLine(summaryToPrint);
         }
     }
 
@@ -445,10 +505,30 @@ public class IrcClient {
             summaryToPrint = activeInfoRequest.formatSummary();
             clearActiveInfoRequestLocked();
         }
+        writeLine(summaryToPrint);
+    }
 
+    private void clearActiveInfoRequest(ChannelInfoRequest expected) {
+        synchronized (infoLock) {
+            if (expected != null && activeInfoRequest != expected) {
+                return;
+            }
+            clearActiveInfoRequestLocked();
+        }
+    }
+
+    private void clearActiveInfoRequestLocked() {
+        if (activeInfoTimeout != null) {
+            activeInfoTimeout.cancel(false);
+        }
+        activeInfoTimeout = null;
+        activeInfoRequest = null;
+    }
+
+    private void writeLine(String text) {
         MessageOutput currentOutput = output;
         if (currentOutput != null) {
-            currentOutput.writeLine(summaryToPrint);
+            currentOutput.writeLine(text);
         }
     }
 
@@ -456,8 +536,11 @@ public class IrcClient {
         if (registeredNickname == null || message.prefix() == null) {
             return false;
         }
-
         return registeredNickname.equals(nicknameFromPrefix(message.prefix()));
+    }
+
+    private boolean isUserEvent(IrcMessage message) {
+        return message.prefix() != null && message.prefix().indexOf('!') > 0;
     }
 
     private String nicknameFromPrefix(String prefix) {
@@ -477,5 +560,4 @@ public class IrcClient {
             throw new IllegalArgumentException("Некоректна назва каналу.");
         }
     }
-
 }

@@ -53,13 +53,27 @@ public class ConsoleCommandHandler {
 
                     String host = serverArguments[0];
                     int port = Integer.parseInt(serverArguments[1]);
-                    Settings expected = client.settings().withServer(host, port);
-                    client.setServer(host, port);
+                    if (client.isConnected()) {
+                        output.writeLine("Спочатку виконайте /disconnect.");
+                        return true;
+                    }
 
-                    persist(SettingsChange.server(host, port),
-                            "Налаштування сервера збережено.",
-                            "Налаштування сервера оновлено.",
-                            updated -> client.applySettingsIfCurrent(expected, updated));
+                    if (settingsSaver == null) {
+                        client.setServer(host, port);
+                        output.writeLine("Налаштування сервера оновлено.");
+                        return true;
+                    }
+
+                    SettingsSaver.Selection selection = settingsSaver.selectServer(
+                            host, port, SettingsSaver.DEFAULT_SELECTION_TIMEOUT);
+                    client.applySettings(selection.settings());
+                    output.writeLine("Сервер вибрано: " + host + ":" + port + ".");
+                    output.writeLine(selection.profileFound()
+                            ? "Профіль сервера завантажено."
+                            : "Профіль для цього сервера не знайдено, використано початкові значення.");
+                    if (selection.warning() != null && !selection.warning().isBlank()) {
+                        output.writeLine("Увага: " + selection.warning());
+                    }
                 } catch (IllegalArgumentException e) {
                     output.writeLine("Некоректні параметри сервера. Використання: /server <хост> <порт від 1 до 65535>.");
                 }
@@ -115,7 +129,7 @@ public class ConsoleCommandHandler {
                     client.joinChannel(arguments.strip());
                     output.writeLine("Запит на приєднання до #coursework надіслано.");
                 } catch (IllegalArgumentException e) {
-                    output.writeLine("Використання: /join #coursework");
+                    output.writeLine("Використання: /join #канал");
                 } catch (IllegalStateException e) {
                     output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
                 } catch (IOException e) {
@@ -128,7 +142,7 @@ public class ConsoleCommandHandler {
                     client.partChannel(arguments.strip());
                     output.writeLine("Запит на вихід із #coursework надіслано.");
                 } catch (IllegalArgumentException e) {
-                    output.writeLine("Використання: /part #coursework");
+                    output.writeLine("Використання: /part #канал");
                 } catch (IllegalStateException e) {
                     output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
                 } catch (IOException e) {
@@ -176,6 +190,9 @@ public class ConsoleCommandHandler {
             case "/connect" -> {
                 try {
                     client.connect();
+                    if (settingsSaver != null) {
+                        settingsSaver.beginSession();
+                    }
                     client.startReading(output);
                     output.writeLine("TCP-з’єднання встановлено.");
                 } catch (IllegalStateException e) {
@@ -192,6 +209,9 @@ public class ConsoleCommandHandler {
                 }
                 try {
                     client.disconnect();
+                    if (settingsSaver != null) {
+                        settingsSaver.endSession();
+                    }
                     output.writeLine("З’єднання закрито.");
                 } catch (IOException e) {
                     output.writeLine("Не вдалося закрити з’єднання.");

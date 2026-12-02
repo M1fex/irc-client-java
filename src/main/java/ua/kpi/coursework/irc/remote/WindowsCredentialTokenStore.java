@@ -8,29 +8,61 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Зберігає токен у Windows Credential Manager (сховище PasswordVault).
- * Токен не потрапляє до файлів проєкту й не передається через аргументи
- * командного рядка: він надсилається PowerShell через стандартний ввід.
+ * Кожен базовий URL API має окремий запис. Відсутність запису, помилка
+ * читання й тайм-аут розрізняються, щоб клієнт не реєстрував нову
+ * інсталяцію через тимчасову помилку.
  */
 public final class WindowsCredentialTokenStore implements TokenStore {
     private static final String RESOURCE = "IrcClientSettings";
-    private static final String USERNAME = "installation-token";
+    private static final int NOT_FOUND = 3;
     private static final String POWERSHELL_HEADER = """
             $ErrorActionPreference = 'Stop'
             [Windows.Security.Credentials.PasswordVault,Windows.Security.Credentials,ContentType=WindowsRuntime] | Out-Null
             $vault = New-Object Windows.Security.Credentials.PasswordVault
             """;
 
+    private final String username;
+
+    public WindowsCredentialTokenStore() {
+        this("installation-token");
+    }
+
+    /** @param scope стабільне ім'я простору, наприклад хеш базового URL API */
+    public WindowsCredentialTokenStore(String scope) {
+        if (scope == null || scope.isBlank()) {
+            throw new IllegalArgumentException("Прострір токена не може бути порожнім");
+        }
+        this.username = "installation-token@" + scope;
+    }
+
     @Override
     public Optional<String> load() throws IOException {
         String script = POWERSHELL_HEADER + """
+                $found = @()
                 try {
-                    $credential = $vault.Retrieve('%s', '%s')
+                    $found = @($vault.FindAllByResource('%s') | Where-Object { $_.UserName -eq '%s' })
+                } catch {
+                    [Console]::Error.Write($_.Exception.Message)
+                    exit 4
+                }
+                if ($found.Count -eq 0) { exit 3 }
+                try {
+                    $credential = $found[0]
                     $credential.RetrievePassword()
                     [Console]::Out.Write($credential.Password)
                 } catch {
+                    [Console]::Error.Write($_.Exception.Message)
+                    exit 4
                 }
-                """.formatted(RESOURCE, USERNAME);
-        String token = run(script, "").strip();
+                """.formatted(RESOURCE, username);
+        ProcessResult result = run(script, "");
+        if (result.exitCode() == NOT_FOUND) {
+            return Optional.empty();
+        }
+        if (result.exitCode() != 0) {
+            throw new IOException("Windows Credential Manager: " + result.output().strip());
+        }
+        String token = result.output().strip();
         return token.isEmpty() ? Optional.empty() : Optional.of(token);
     }
 
@@ -42,22 +74,43 @@ public final class WindowsCredentialTokenStore implements TokenStore {
         String script = POWERSHELL_HEADER + """
                 $token = [Console]::In.ReadToEnd().Trim()
                 if ([string]::IsNullOrWhiteSpace($token)) { exit 2 }
-                try { $vault.Remove($vault.Retrieve('%s', '%s')) } catch { }
-                $credential = New-Object Windows.Security.Credentials.PasswordCredential('%s', '%s', $token)
-                $vault.Add($credential)
-                """.formatted(RESOURCE, USERNAME, RESOURCE, USERNAME);
-        run(script, token);
+                try {
+                    @($vault.FindAllByResource('%s') | Where-Object { $_.UserName -eq '%s' }) | ForEach-Object { $vault.Remove($_) }
+                } catch {
+                    [Console]::Error.Write($_.Exception.Message)
+                    exit 4
+                }
+                try {
+                    $credential = New-Object -TypeName 'Windows.Security.Credentials.PasswordCredential' -ArgumentList @('%s', '%s', $token)
+                    $vault.Add($credential)
+                } catch {
+                    [Console]::Error.Write($_.Exception.Message)
+                    exit 4
+                }
+                """.formatted(RESOURCE, username, RESOURCE, username);
+        ProcessResult result = run(script, token);
+        if (result.exitCode() != 0) {
+            throw new IOException("Windows Credential Manager: " + result.output().strip());
+        }
     }
 
     @Override
     public void clear() throws IOException {
         String script = POWERSHELL_HEADER + """
-                try { $vault.Remove($vault.Retrieve('%s', '%s')) } catch { }
-                """.formatted(RESOURCE, USERNAME);
-        run(script, "");
+                try {
+                    @($vault.FindAllByResource('%s') | Where-Object { $_.UserName -eq '%s' }) | ForEach-Object { $vault.Remove($_) }
+                } catch {
+                    [Console]::Error.Write($_.Exception.Message)
+                    exit 4
+                }
+                """.formatted(RESOURCE, username);
+        ProcessResult result = run(script, "");
+        if (result.exitCode() != 0) {
+            throw new IOException("Windows Credential Manager: " + result.output().strip());
+        }
     }
 
-    private static String run(String script, String stdin) throws IOException {
+    private static ProcessResult run(String script, String stdin) throws IOException {
         String encoded = Base64.getEncoder().encodeToString(
                 script.getBytes(StandardCharsets.UTF_16LE));
         ProcessBuilder builder = new ProcessBuilder(
@@ -68,7 +121,6 @@ public final class WindowsCredentialTokenStore implements TokenStore {
         try (var input = process.getOutputStream()) {
             input.write(stdin.getBytes(StandardCharsets.UTF_8));
         }
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         try {
             if (!process.waitFor(20, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
@@ -79,9 +131,10 @@ public final class WindowsCredentialTokenStore implements TokenStore {
             Thread.currentThread().interrupt();
             throw new IOException("Очікування PowerShell перервано", e);
         }
-        if (process.exitValue() != 0) {
-            throw new IOException("Windows Credential Manager повернув помилку: " + output.strip());
-        }
-        return output;
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        return new ProcessResult(process.exitValue(), output);
+    }
+
+    private record ProcessResult(int exitCode, String output) {
     }
 }
