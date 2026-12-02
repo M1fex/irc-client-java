@@ -5,52 +5,64 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 
-/** Зберігає налаштування одного профілю в таблиці {@code settings} PostgreSQL. */
+/**
+ * Зберігає профілі в PostgreSQL. Унікальний ключ профілю — власник, адреса
+ * IRC-сервера й порт. Завдяки цьому один власник має окремі налаштування для
+ * кожного IRC-сервера, а різні власники не бачать профілів одне одного.
+ */
 public final class PostgresSettingsStore implements SettingsStore {
 
-    private static final String CREATE_TABLE = """
-            CREATE TABLE IF NOT EXISTS settings (
-                profile    TEXT PRIMARY KEY,
-                host       TEXT NOT NULL,
-                port       INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
-                nickname   TEXT NOT NULL,
-                username   TEXT NOT NULL,
-                realname   TEXT NOT NULL,
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-            )
-            """;
-
-    private static final String UPSERT = """
-            INSERT INTO settings (profile, host, port, nickname, username, realname)
+    private static final String UPSERT_PROFILE = """
+            INSERT INTO irc_profiles (owner_id, host, port, nickname, username, realname)
             VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT (profile) DO UPDATE SET
-                host = EXCLUDED.host,
-                port = EXCLUDED.port,
+            ON CONFLICT (owner_id, host, port) DO UPDATE SET
                 nickname = EXCLUDED.nickname,
                 username = EXCLUDED.username,
                 realname = EXCLUDED.realname,
                 updated_at = now()
             """;
 
+    private static final String INSERT_IF_ABSENT = """
+            INSERT INTO irc_profiles (owner_id, host, port, nickname, username, realname)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (owner_id, host, port) DO NOTHING
+            """;
+
     private static final String SELECT_ONE = """
             SELECT host, port, nickname, username, realname
-            FROM settings
-            WHERE profile = ?
+            FROM irc_profiles
+            WHERE owner_id = ? AND host = ? AND port = ?
             """;
 
     private static final String SELECT_ONE_FOR_UPDATE = SELECT_ONE + " FOR UPDATE";
 
-    private static final String INSERT_IF_ABSENT = """
-            INSERT INTO settings (profile, host, port, nickname, username, realname)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT (profile) DO NOTHING
+    private static final String SELECT_LAST_SELECTED = """
+            SELECT p.host, p.port, p.nickname, p.username, p.realname
+            FROM irc_owner_state s
+            JOIN irc_profiles p
+              ON p.owner_id = s.owner_id AND p.host = s.last_host AND p.port = s.last_port
+            WHERE s.owner_id = ?
+            """;
+
+    private static final String SELECT_MOST_RECENT = """
+            SELECT host, port, nickname, username, realname
+            FROM irc_profiles
+            WHERE owner_id = ?
+            ORDER BY updated_at DESC, host, port
+            LIMIT 1
+            """;
+
+    private static final String UPSERT_OWNER_STATE = """
+            INSERT INTO irc_owner_state (owner_id, last_host, last_port)
+            VALUES (?, ?, ?)
+            ON CONFLICT (owner_id) DO UPDATE SET
+                last_host = EXCLUDED.last_host,
+                last_port = EXCLUDED.last_port,
+                updated_at = now()
             """;
 
     private final DatabaseConfig config;
@@ -59,13 +71,12 @@ public final class PostgresSettingsStore implements SettingsStore {
         this.config = config;
     }
 
-    /** Перевіряє з'єднання і створює таблицю, якщо її ще немає. */
+    /** Перевіряє з'єднання і створює потрібні таблиці, якщо їх ще немає. */
     public static PostgresSettingsStore open(DatabaseConfig config) throws SettingsStoreException {
         Objects.requireNonNull(config, "config");
         PostgresSettingsStore store = new PostgresSettingsStore(config);
-        try (Connection connection = store.connect();
-             Statement statement = connection.createStatement()) {
-            statement.execute(CREATE_TABLE);
+        try (Connection connection = store.connect()) {
+            PostgresSchema.initialize(connection);
             return store;
         } catch (SQLException e) {
             throw new SettingsStoreException(
@@ -74,44 +85,94 @@ public final class PostgresSettingsStore implements SettingsStore {
     }
 
     @Override
-    public Optional<Settings> load() throws SettingsStoreException {
+    public Optional<Settings> load(ProfileKey key) throws SettingsStoreException {
+        Objects.requireNonNull(key, "key");
         try (Connection connection = connect();
              PreparedStatement statement = connection.prepareStatement(SELECT_ONE)) {
-            statement.setString(1, config.profile());
+            bindKey(statement, 1, key);
             try (ResultSet rows = statement.executeQuery()) {
                 if (!rows.next()) {
                     return Optional.empty();
                 }
-                return Optional.of(readSettings(rows));
+                return Optional.of(readSettings(rows, key));
             }
         } catch (SQLException e) {
             throw new SettingsStoreException(
-                    "Не вдалося прочитати профіль '" + config.profile() + "': " + e.getMessage(), e);
+                    "Не вдалося прочитати профіль " + key + ": " + e.getMessage(), e);
         } catch (IllegalArgumentException e) {
             throw new SettingsStoreException(
-                    "У БД некоректні налаштування профілю '" + config.profile() + "': " + e.getMessage(), e);
+                    "У БД некоректні налаштування профілю " + key + ": " + e.getMessage(), e);
         }
     }
 
     @Override
-    public Settings update(SettingsChange change) throws SettingsStoreException {
-        Objects.requireNonNull(change, "change");
-        Settings seed;
-        try {
-            seed = change.applyTo(Settings.defaults());
+    public Optional<Settings> loadLastSelected(String owner) throws SettingsStoreException {
+        requireOwner(owner);
+        try (Connection connection = connect()) {
+            Optional<Settings> selected = loadLastSelected(connection, owner);
+            if (selected.isPresent()) {
+                return selected;
+            }
+            try (PreparedStatement statement = connection.prepareStatement(SELECT_MOST_RECENT)) {
+                statement.setString(1, owner);
+                try (ResultSet rows = statement.executeQuery()) {
+                    if (!rows.next()) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(readSettings(rows, new ProfileKey(
+                            owner, rows.getString("host"), rows.getInt("port"))));
+                }
+            }
+        } catch (SQLException e) {
+            throw new SettingsStoreException(
+                    "Не вдалося прочитати останній профіль власника '" + owner + "': "
+                            + e.getMessage(), e);
         } catch (IllegalArgumentException e) {
             throw new SettingsStoreException(
-                    "Некоректні налаштування профілю '" + config.profile() + "': " + e.getMessage(), e);
+                    "У БД некоректні налаштування власника '" + owner + "': " + e.getMessage(), e);
         }
+    }
+
+    @Override
+    public Settings save(ProfileKey key, Settings settings) throws SettingsStoreException {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(settings, "settings");
+        requireSameKey(key, settings);
+        try (Connection connection = connect()) {
+            connection.setAutoCommit(false);
+            try {
+                upsertProfile(connection, key, settings);
+                rememberServer(connection, key);
+                connection.commit();
+                return settings;
+            } catch (SQLException | RuntimeException e) {
+                rollback(connection, e);
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new SettingsStoreException(
+                    "Не вдалося зберегти профіль " + key + ": " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public Settings update(ProfileKey key, SettingsChange change) throws SettingsStoreException {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(change, "change");
+        requireChangeMatchesKey(key, change);
+
+        Settings seed = new Settings(
+                key.host(),
+                key.port(),
+                change.nickname() != null ? change.nickname() : Settings.DEFAULT_NICKNAME,
+                change.username() != null ? change.username() : Settings.DEFAULT_USERNAME,
+                change.realname() != null ? change.realname() : Settings.DEFAULT_REALNAME);
 
         try (Connection connection = connect()) {
+            connection.setAutoCommit(false);
             try {
-                connection.setAutoCommit(false);
-
                 try (PreparedStatement insert = connection.prepareStatement(INSERT_IF_ABSENT)) {
-                    insert.setString(1, config.profile());
-                    insert.setString(2, seed.host());
-                    insert.setInt(3, seed.port());
+                    bindKey(insert, 1, key);
                     insert.setString(4, seed.nickname());
                     insert.setString(5, seed.username());
                     insert.setString(6, seed.realname());
@@ -120,100 +181,149 @@ public final class PostgresSettingsStore implements SettingsStore {
 
                 Settings current;
                 try (PreparedStatement select = connection.prepareStatement(SELECT_ONE_FOR_UPDATE)) {
-                    select.setString(1, config.profile());
+                    bindKey(select, 1, key);
                     try (ResultSet rows = select.executeQuery()) {
                         if (!rows.next()) {
                             throw new SQLException("Профіль не знайдено після створення");
                         }
-                        current = readSettings(rows);
+                        current = readSettings(rows, key);
                     }
                 }
 
-                Settings updated = change.applyTo(current);
-                updateChangedFields(connection, change);
+                Settings updated = new Settings(
+                        key.host(),
+                        key.port(),
+                        change.nickname() != null ? change.nickname() : current.nickname(),
+                        change.username() != null ? change.username() : current.username(),
+                        change.realname() != null ? change.realname() : current.realname());
+
+                updateChangedFields(connection, key, change);
+                rememberServer(connection, key);
                 connection.commit();
                 return updated;
             } catch (SQLException | RuntimeException e) {
-                try {
-                    connection.rollback();
-                } catch (SQLException rollbackException) {
-                    e.addSuppressed(rollbackException);
-                }
+                rollback(connection, e);
                 throw e;
             }
         } catch (SQLException e) {
             throw new SettingsStoreException(
-                    "Не вдалося оновити профіль '" + config.profile() + "': " + e.getMessage(), e);
+                    "Не вдалося оновити профіль " + key + ": " + e.getMessage(), e);
         } catch (IllegalArgumentException e) {
             throw new SettingsStoreException(
-                    "У БД некоректні налаштування профілю '" + config.profile() + "': " + e.getMessage(), e);
+                    "У БД некоректні налаштування профілю " + key + ": " + e.getMessage(), e);
         }
     }
 
-    @Override
-    public void save(Settings settings) throws SettingsStoreException {
-        Objects.requireNonNull(settings, "settings");
-        try (Connection connection = connect();
-             PreparedStatement statement = connection.prepareStatement(UPSERT)) {
-            statement.setString(1, config.profile());
-            statement.setString(2, settings.host());
-            statement.setInt(3, settings.port());
+    private Optional<Settings> loadLastSelected(Connection connection, String owner)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_LAST_SELECTED)) {
+            statement.setString(1, owner);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    return Optional.empty();
+                }
+                return Optional.of(readSettings(rows, new ProfileKey(
+                        owner, rows.getString("host"), rows.getInt("port"))));
+            }
+        }
+    }
+
+    private void upsertProfile(Connection connection, ProfileKey key, Settings settings)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(UPSERT_PROFILE)) {
+            bindKey(statement, 1, key);
             statement.setString(4, settings.nickname());
             statement.setString(5, settings.username());
             statement.setString(6, settings.realname());
             statement.executeUpdate();
-        } catch (SQLException e) {
-            throw new SettingsStoreException(
-                    "Не вдалося зберегти профіль '" + config.profile() + "': " + e.getMessage(), e);
         }
     }
 
-    private void updateChangedFields(Connection connection, SettingsChange change) throws SQLException {
-        StringBuilder sql = new StringBuilder("UPDATE settings SET updated_at = now()");
-        List<Object> values = new ArrayList<>();
-        if (change.host() != null) {
-            sql.append(", host = ?");
-            values.add(change.host());
-        }
-        if (change.port() != null) {
-            sql.append(", port = ?");
-            values.add(change.port());
-        }
-        if (change.nickname() != null) {
-            sql.append(", nickname = ?");
-            values.add(change.nickname());
-        }
-        if (change.username() != null) {
-            sql.append(", username = ?");
-            values.add(change.username());
-        }
-        if (change.realname() != null) {
-            sql.append(", realname = ?");
-            values.add(change.realname());
-        }
-        sql.append(" WHERE profile = ?");
-
-        try (PreparedStatement statement = connection.prepareStatement(sql.toString())) {
-            int index = 1;
-            for (Object value : values) {
-                if (value instanceof Integer port) {
-                    statement.setInt(index++, port);
-                } else {
-                    statement.setString(index++, (String) value);
-                }
-            }
-            statement.setString(index, config.profile());
+    private void rememberServer(Connection connection, ProfileKey key) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(UPSERT_OWNER_STATE)) {
+            statement.setString(1, key.owner());
+            statement.setString(2, key.host());
+            statement.setInt(3, key.port());
             statement.executeUpdate();
         }
     }
 
-    private static Settings readSettings(ResultSet rows) throws SQLException {
+    private void updateChangedFields(Connection connection, ProfileKey key, SettingsChange change)
+            throws SQLException {
+        if (!change.changesNickname() && !change.changesUser()) {
+            return;
+        }
+        StringBuilder sql = new StringBuilder("UPDATE irc_profiles SET updated_at = now()");
+        if (change.nickname() != null) {
+            sql.append(", nickname = ?");
+        }
+        if (change.username() != null) {
+            sql.append(", username = ?");
+        }
+        if (change.realname() != null) {
+            sql.append(", realname = ?");
+        }
+        sql.append(" WHERE owner_id = ? AND host = ? AND port = ?");
+
+        try (PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+            int index = 1;
+            if (change.nickname() != null) {
+                statement.setString(index++, change.nickname());
+            }
+            if (change.username() != null) {
+                statement.setString(index++, change.username());
+            }
+            if (change.realname() != null) {
+                statement.setString(index++, change.realname());
+            }
+            bindKey(statement, index, key);
+            statement.executeUpdate();
+        }
+    }
+
+    private static Settings readSettings(ResultSet rows, ProfileKey key) throws SQLException {
         return new Settings(
-                rows.getString("host"),
-                rows.getInt("port"),
+                key.host(),
+                key.port(),
                 rows.getString("nickname"),
                 rows.getString("username"),
                 rows.getString("realname"));
+    }
+
+    private static void bindKey(PreparedStatement statement, int index, ProfileKey key)
+            throws SQLException {
+        statement.setString(index, key.owner());
+        statement.setString(index + 1, key.host());
+        statement.setInt(index + 2, key.port());
+    }
+
+    private static void requireOwner(String owner) {
+        if (owner == null || owner.isBlank()) {
+            throw new IllegalArgumentException("Власник профілю не може бути порожнім");
+        }
+    }
+
+    private static void requireSameKey(ProfileKey key, Settings settings) {
+        if (!key.host().equals(settings.host()) || key.port() != settings.port()) {
+            throw new IllegalArgumentException(
+                    "Адреса й порт у налаштуваннях мають збігатися з ключем профілю");
+        }
+    }
+
+    private static void requireChangeMatchesKey(ProfileKey key, SettingsChange change) {
+        if ((change.host() != null && !change.host().equals(key.host()))
+                || (change.port() != null && change.port() != key.port())) {
+            throw new IllegalArgumentException(
+                    "Зміна сервера має виконуватися для профілю нового сервера");
+        }
+    }
+
+    private static void rollback(Connection connection, Exception cause) {
+        try {
+            connection.rollback();
+        } catch (SQLException rollbackException) {
+            cause.addSuppressed(rollbackException);
+        }
     }
 
     private Connection connect() throws SQLException {

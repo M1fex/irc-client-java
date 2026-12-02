@@ -79,6 +79,27 @@ class IrcClientTest {
     }
 
     @Test
+    void appliesStoredServerProfileOnlyWhenSettingsWereNotChangedMeanwhile() {
+        IrcClient client = new IrcClient(new Settings(
+                "a.example.org", 6667, "alice", "alice_u", "Alice"));
+        Settings expected = new Settings(
+                "b.example.org", 7000, "alice", "alice_u", "Alice");
+        Settings stored = new Settings(
+                "b.example.org", 7000, "saved", "saved_u", "Saved");
+
+        client.applySettingsIfCurrent(expected, stored);
+        assertEquals("alice", client.settings().nickname());
+
+        client.setServer("b.example.org", 7000);
+        client.applySettingsIfCurrent(expected, stored);
+        assertEquals(stored, client.settings());
+
+        client.setNickname("newer");
+        client.applySettingsIfCurrent(expected, stored);
+        assertEquals("newer", client.settings().nickname());
+    }
+
+    @Test
     void notifiesListenerOnlyForServerConfirmedNicknameChange() throws IOException {
         ConnectionManager.getInstance().disconnect();
 

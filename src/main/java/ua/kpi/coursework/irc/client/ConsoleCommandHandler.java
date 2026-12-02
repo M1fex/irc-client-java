@@ -2,7 +2,9 @@ package ua.kpi.coursework.irc.client;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.function.Consumer;
 
+import ua.kpi.coursework.irc.settings.Settings;
 import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.ui.MessageOutput;
 
@@ -51,11 +53,13 @@ public class ConsoleCommandHandler {
 
                     String host = serverArguments[0];
                     int port = Integer.parseInt(serverArguments[1]);
+                    Settings expected = client.settings().withServer(host, port);
                     client.setServer(host, port);
 
                     persist(SettingsChange.server(host, port),
                             "Налаштування сервера збережено.",
-                            "Налаштування сервера оновлено.");
+                            "Налаштування сервера оновлено.",
+                            updated -> client.applySettingsIfCurrent(expected, updated));
                 } catch (IllegalArgumentException e) {
                     output.writeLine("Некоректні параметри сервера. Використання: /server <хост> <порт від 1 до 65535>.");
                 }
@@ -219,10 +223,15 @@ public class ConsoleCommandHandler {
     }
 
     private void persist(SettingsChange change, String savedMessage, String withoutStoreMessage) {
+        persist(change, savedMessage, withoutStoreMessage, null);
+    }
+
+    private void persist(SettingsChange change, String savedMessage, String withoutStoreMessage,
+                         Consumer<Settings> onSaved) {
         if (settingsSaver == null) {
             output.writeLine(withoutStoreMessage);
         } else {
-            settingsSaver.save(change, savedMessage);
+            settingsSaver.save(change, savedMessage, onSaved);
         }
     }
 }

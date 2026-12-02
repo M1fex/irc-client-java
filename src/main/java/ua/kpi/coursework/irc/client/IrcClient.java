@@ -57,6 +57,17 @@ public class IrcClient {
         this.settings = Objects.requireNonNull(settings, "settings");
     }
 
+    /**
+     * Застосовує профіль вибраного сервера, лише якщо користувач не змінив
+     * налаштування, доки тривав запис. Так пізніша команда {@code /nick} не
+     * перетирається відповіддю сховища на попередню команду {@code /server}.
+     */
+    public synchronized void applySettingsIfCurrent(Settings expected, Settings updated) {
+        if (settings.equals(expected)) {
+            settings = Objects.requireNonNull(updated, "updated");
+        }
+    }
+
     public Settings settings() {
         return settings;
     }

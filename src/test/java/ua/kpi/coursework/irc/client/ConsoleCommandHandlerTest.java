@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
+import ua.kpi.coursework.irc.settings.ProfileKey;
 import ua.kpi.coursework.irc.settings.Settings;
 import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.settings.SettingsStore;
@@ -460,7 +461,7 @@ class ConsoleCommandHandlerTest {
         RecordingStore store = new RecordingStore();
         List<String> messages = new CopyOnWriteArrayList<>();
         IrcClient client = new IrcClient();
-        SettingsSaver saver = new SettingsSaver(store, messages::add);
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
         try {
             ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
@@ -471,6 +472,34 @@ class ConsoleCommandHandlerTest {
             assertEquals("irc.example.org", client.settings().host());
             assertEquals(7000, client.settings().port());
             assertEquals(List.of(SettingsChange.server("irc.example.org", 7000)), store.changes);
+            assertEquals(List.of(new ProfileKey("default", "irc.example.org", 7000)), store.keys);
+            assertEquals(List.of("Налаштування сервера збережено."), messages);
+        } finally {
+            saver.close();
+        }
+    }
+
+    @Test
+    void serverCommandAppliesProfileStoredForTargetServer() {
+        RecordingStore store = new RecordingStore() {
+            @Override
+            public Settings update(ProfileKey key, SettingsChange change) {
+                return new Settings(key.host(), key.port(), "saved-nick", "saved-user", "Saved");
+            }
+        };
+        List<String> messages = new CopyOnWriteArrayList<>();
+        IrcClient client = new IrcClient();
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
+
+        try {
+            ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
+
+            assertTrue(handler.handle("/server irc.example.org 7000"));
+            assertTrue(saver.awaitIdle(Duration.ofSeconds(2)));
+
+            assertEquals("saved-nick", client.settings().nickname());
+            assertEquals("saved-user", client.settings().username());
+            assertEquals("Saved", client.settings().realname());
             assertEquals(List.of("Налаштування сервера збережено."), messages);
         } finally {
             saver.close();
@@ -482,7 +511,7 @@ class ConsoleCommandHandlerTest {
         RecordingStore store = new RecordingStore();
         List<String> messages = new CopyOnWriteArrayList<>();
         IrcClient client = new IrcClient();
-        SettingsSaver saver = new SettingsSaver(store, messages::add);
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
         try {
             ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
@@ -504,7 +533,7 @@ class ConsoleCommandHandlerTest {
         RecordingStore store = new RecordingStore();
         List<String> messages = new CopyOnWriteArrayList<>();
         IrcClient client = new IrcClient();
-        SettingsSaver saver = new SettingsSaver(store, messages::add);
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
         try {
             ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
@@ -524,13 +553,14 @@ class ConsoleCommandHandlerTest {
     void serverCommandReportsStoreFailure() {
         RecordingStore store = new RecordingStore() {
             @Override
-            public Settings update(SettingsChange change) throws SettingsStoreException {
+            public Settings update(ProfileKey key, SettingsChange change)
+                    throws SettingsStoreException {
                 throw new SettingsStoreException("db is down");
             }
         };
         List<String> messages = new CopyOnWriteArrayList<>();
         IrcClient client = new IrcClient();
-        SettingsSaver saver = new SettingsSaver(store, messages::add);
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
         try {
             ConsoleCommandHandler handler = new ConsoleCommandHandler(client, messages::add, saver);
@@ -581,22 +611,34 @@ class ConsoleCommandHandlerTest {
                 messages);
     }
 
+    private static final ProfileKey KEY =
+            new ProfileKey("default", Settings.DEFAULT_HOST, Settings.DEFAULT_PORT);
+
     private static class RecordingStore implements SettingsStore {
         private final List<SettingsChange> changes = new CopyOnWriteArrayList<>();
+        private final List<ProfileKey> keys = new CopyOnWriteArrayList<>();
         private volatile Settings current = Settings.defaults();
 
         @Override
-        public Optional<Settings> load() {
+        public Optional<Settings> load(ProfileKey key) {
             return Optional.of(current);
         }
 
         @Override
-        public void save(Settings settings) {
-            current = settings;
+        public Optional<Settings> loadLastSelected(String owner) {
+            return Optional.of(current);
         }
 
         @Override
-        public Settings update(SettingsChange change) throws SettingsStoreException {
+        public Settings save(ProfileKey key, Settings settings) {
+            current = settings;
+            return current;
+        }
+
+        @Override
+        public Settings update(ProfileKey key, SettingsChange change)
+                throws SettingsStoreException {
+            keys.add(key);
             changes.add(change);
             current = change.applyTo(current);
             return current;

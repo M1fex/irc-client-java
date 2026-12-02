@@ -16,6 +16,7 @@
     <maven.compiler.release>21</maven.compiler.release>
     <postgresql.version>42.7.7</postgresql.version>
     <testcontainers.version>2.0.5</testcontainers.version>
+    <jackson.version>2.17.2</jackson.version>
   </properties>
 
   <dependencyManagement>
@@ -43,6 +44,11 @@
       <artifactId>postgresql</artifactId>
       <version>${postgresql.version}</version>
       <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>${jackson.version}</version>
     </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>

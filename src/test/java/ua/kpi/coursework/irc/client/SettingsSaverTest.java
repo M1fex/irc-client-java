@@ -7,6 +7,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Test;
 
+import ua.kpi.coursework.irc.settings.ProfileKey;
 import ua.kpi.coursework.irc.settings.Settings;
 import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.settings.SettingsStore;
@@ -17,17 +18,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SettingsSaverTest {
 
+    private static final ProfileKey KEY =
+            new ProfileKey("alice", "irc.example.org", 6667);
+
     @Test
     void savesChangeAndReportsSuccessOnlyAfterStoreResponse() {
-        RecordingStore store = new RecordingStore(Settings.defaults());
+        RecordingStore store = new RecordingStore();
         List<String> messages = new CopyOnWriteArrayList<>();
-        SettingsSaver saver = new SettingsSaver(store, messages::add);
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
         try {
             saver.save(SettingsChange.nickname("alice2"), "Нік збережено.");
 
             assertTrue(saver.awaitIdle(Duration.ofSeconds(2)));
-            assertEquals(List.of(SettingsChange.nickname("alice2")), store.changes);
+            assertEquals(List.of(new Change(KEY, SettingsChange.nickname("alice2"))),
+                    store.changes);
             assertEquals("alice2", store.current.nickname());
             assertEquals(List.of("Нік збережено."), messages);
         } finally {
@@ -37,14 +42,15 @@ class SettingsSaverTest {
 
     @Test
     void reportsStoreFailureAndKeepsRunning() {
-        RecordingStore store = new RecordingStore(Settings.defaults()) {
+        RecordingStore store = new RecordingStore() {
             @Override
-            public Settings update(SettingsChange change) throws SettingsStoreException {
+            public Settings update(ProfileKey key, SettingsChange change)
+                    throws SettingsStoreException {
                 throw new SettingsStoreException("db is down");
             }
         };
         List<String> messages = new CopyOnWriteArrayList<>();
-        SettingsSaver saver = new SettingsSaver(store, messages::add);
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
         try {
             saver.save(SettingsChange.nickname("alice2"), "Нік збережено.");
@@ -58,19 +64,20 @@ class SettingsSaverTest {
 
     @Test
     void closeWaitsForQueuedWrite() {
-        RecordingStore store = new RecordingStore(Settings.defaults()) {
+        RecordingStore store = new RecordingStore() {
             @Override
-            public Settings update(SettingsChange change) throws SettingsStoreException {
+            public Settings update(ProfileKey key, SettingsChange change)
+                    throws SettingsStoreException {
                 try {
                     Thread.sleep(50);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
-                return super.update(change);
+                return super.update(key, change);
             }
         };
         List<String> messages = new CopyOnWriteArrayList<>();
-        SettingsSaver saver = new SettingsSaver(store, messages::add);
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
         saver.save(SettingsChange.nickname("alice2"), "Нік збережено.");
         saver.close();
@@ -81,9 +88,9 @@ class SettingsSaverTest {
 
     @Test
     void rejectsNewChangeAfterClose() {
-        RecordingStore store = new RecordingStore(Settings.defaults());
+        RecordingStore store = new RecordingStore();
         List<String> messages = new CopyOnWriteArrayList<>();
-        SettingsSaver saver = new SettingsSaver(store, messages::add);
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
         saver.close();
         saver.save(SettingsChange.nickname("alice2"), "Нік збережено.");
@@ -92,28 +99,62 @@ class SettingsSaverTest {
         assertEquals(List.of("Зміни не збережено: застосунок завершується."), messages);
     }
 
-    private static class RecordingStore implements SettingsStore {
-        private final List<SettingsChange> changes = new CopyOnWriteArrayList<>();
-        private volatile Settings current;
+    @Test
+    void serverChangeSwitchesKeyForFollowingChanges() {
+        RecordingStore store = new RecordingStore();
+        List<String> messages = new CopyOnWriteArrayList<>();
+        SettingsSaver saver = new SettingsSaver(store, KEY, messages::add);
 
-        RecordingStore(Settings current) {
-            this.current = current;
+        try {
+            saver.save(SettingsChange.server("other.example.org", 7000), "Сервер збережено.");
+            saver.save(SettingsChange.nickname("alice2"), "Нік збережено.");
+
+            assertTrue(saver.awaitIdle(Duration.ofSeconds(2)));
+            ProfileKey other = new ProfileKey("alice", "other.example.org", 7000);
+            assertEquals(List.of(
+                    new Change(other, SettingsChange.server("other.example.org", 7000)),
+                    new Change(other, SettingsChange.nickname("alice2"))), store.changes);
+            assertEquals(other, saver.key());
+        } finally {
+            saver.close();
+        }
+    }
+
+    private record Change(ProfileKey key, SettingsChange change) {
+    }
+
+    private static class RecordingStore implements SettingsStore {
+        private final List<Change> changes = new CopyOnWriteArrayList<>();
+        private volatile Settings current = Settings.defaults();
+        private volatile ProfileKey currentKey = KEY;
+
+        @Override
+        public Optional<Settings> load(ProfileKey key) {
+            return key.equals(currentKey) ? Optional.of(current) : Optional.empty();
         }
 
         @Override
-        public Optional<Settings> load() {
+        public Optional<Settings> loadLastSelected(String owner) {
             return Optional.of(current);
         }
 
         @Override
-        public void save(Settings settings) {
+        public Settings save(ProfileKey key, Settings settings) {
+            currentKey = key;
             current = settings;
+            return current;
         }
 
         @Override
-        public Settings update(SettingsChange change) throws SettingsStoreException {
-            changes.add(change);
-            current = change.applyTo(current);
+        public Settings update(ProfileKey key, SettingsChange change)
+                throws SettingsStoreException {
+            changes.add(new Change(key, change));
+            Settings base = key.equals(currentKey)
+                    ? current
+                    : new Settings(key.host(), key.port(), Settings.DEFAULT_NICKNAME,
+                            Settings.DEFAULT_USERNAME, Settings.DEFAULT_REALNAME);
+            currentKey = key;
+            current = change.applyTo(base);
             return current;
         }
     }

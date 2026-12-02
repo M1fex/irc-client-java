@@ -13,6 +13,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Test;
 
+import ua.kpi.coursework.irc.settings.ProfileKey;
 import ua.kpi.coursework.irc.settings.Settings;
 import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.settings.SettingsStore;
@@ -56,20 +57,27 @@ class MainTest {
 
         try (ServerSocket server = new ServerSocket(0)) {
             Settings stored = new Settings(
-                    "127.0.0.1", server.getLocalPort(), "stored-nick", "stored-user", "Stored Real Name");
+                    "127.0.0.1", server.getLocalPort(), "stored-nick", "stored-user",
+                    "Stored Real Name");
             SettingsStore store = new SettingsStore() {
                 @Override
-                public Optional<Settings> load() {
+                public Optional<Settings> load(ProfileKey key) {
+                    return key.equals(ProfileKey.of("default", stored))
+                            ? Optional.of(stored) : Optional.empty();
+                }
+
+                @Override
+                public Optional<Settings> loadLastSelected(String owner) {
                     return Optional.of(stored);
                 }
 
                 @Override
-                public void save(Settings settings) {
+                public Settings save(ProfileKey key, Settings settings) {
                     throw new UnsupportedOperationException("not used in this test");
                 }
 
                 @Override
-                public Settings update(SettingsChange change) {
+                public Settings update(ProfileKey key, SettingsChange change) {
                     return change.applyTo(stored);
                 }
             };
@@ -90,21 +98,59 @@ class MainTest {
     }
 
     @Test
+    void loadsProfileOfServerSelectedByCli() throws Exception {
+        Settings last = new Settings("127.0.0.1", 6663, "last-nick", "last-user", "Last");
+        Settings other = new Settings("127.0.0.2", 7000, "other-nick", "other-user", "Other");
+        SettingsStore store = new SettingsStore() {
+            @Override
+            public Optional<Settings> load(ProfileKey key) {
+                return key.host().equals("127.0.0.2") ? Optional.of(other) : Optional.empty();
+            }
+
+            @Override
+            public Optional<Settings> loadLastSelected(String owner) {
+                return Optional.of(last);
+            }
+
+            @Override
+            public Settings save(ProfileKey key, Settings settings) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Settings update(ProfileKey key, SettingsChange change) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        LaunchOptions options = LaunchOptions.parse(
+                new String[]{"--host", "127.0.0.2", "--port", "7000"}, Map.of());
+
+        Settings effective = Main.resolveStartupSettings(store, options, "default");
+
+        assertEquals(other, effective);
+    }
+
+    @Test
     void reportsUnavailableStoreAndContinuesWithDefaults() throws IOException {
         ScriptUiFactory factory = new ScriptUiFactory(List.of("/foo", "/quit"));
         SettingsStore failingStore = new SettingsStore() {
             @Override
-            public Optional<Settings> load() throws SettingsStoreException {
-                throw new SettingsStoreException("db is down");
-            }
-
-            @Override
-            public void save(Settings settings) {
+            public Optional<Settings> load(ProfileKey key) {
                 throw new UnsupportedOperationException("not used in this test");
             }
 
             @Override
-            public Settings update(SettingsChange change) {
+            public Optional<Settings> loadLastSelected(String owner) throws SettingsStoreException {
+                throw new SettingsStoreException("db is down");
+            }
+
+            @Override
+            public Settings save(ProfileKey key, Settings settings) {
+                throw new UnsupportedOperationException("not used in this test");
+            }
+
+            @Override
+            public Settings update(ProfileKey key, SettingsChange change) {
                 throw new UnsupportedOperationException("not used in this test");
             }
         };
@@ -143,17 +189,23 @@ class MainTest {
         private volatile Settings current = Settings.defaults();
 
         @Override
-        public Optional<Settings> load() {
+        public Optional<Settings> load(ProfileKey key) {
             return Optional.of(current);
         }
 
         @Override
-        public void save(Settings settings) {
-            current = settings;
+        public Optional<Settings> loadLastSelected(String owner) {
+            return Optional.of(current);
         }
 
         @Override
-        public Settings update(SettingsChange change) {
+        public Settings save(ProfileKey key, Settings settings) {
+            current = settings;
+            return current;
+        }
+
+        @Override
+        public Settings update(ProfileKey key, SettingsChange change) {
             changes.add(change);
             current = change.applyTo(current);
             return current;

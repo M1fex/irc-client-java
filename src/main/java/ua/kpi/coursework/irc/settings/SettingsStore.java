@@ -3,15 +3,19 @@ package ua.kpi.coursework.irc.settings;
 import java.util.Optional;
 
 public interface SettingsStore {
-    /** @return збережені налаштування профілю або {@link Optional#empty()}, якщо профіль ще не створювався */
-    Optional<Settings> load() throws SettingsStoreException;
+    /** @return профіль для вказаного ключа або {@link Optional#empty()}, якщо його ще не створювали */
+    Optional<Settings> load(ProfileKey key) throws SettingsStoreException;
 
-    /** Створює профіль або повністю перезаписує його (upsert). */
-    void save(Settings settings) throws SettingsStoreException;
+    /** @return останній вибраний профіль власника або {@link Optional#empty()} */
+    Optional<Settings> loadLastSelected(String owner) throws SettingsStoreException;
+
+    /** Створює профіль або повністю перезаписує значення для вказаного ключа. */
+    Settings save(ProfileKey key, Settings settings) throws SettingsStoreException;
 
     /**
      * Частково оновлює профіль і повертає актуальні значення.
-     * Змінюються лише поля, задані в {@link SettingsChange}.
+     * Змінюються лише поля, задані в {@link SettingsChange}. Адреса й порт є
+     * частиною ключа, тому зміна сервера означає перехід до іншого профілю.
      */
-    Settings update(SettingsChange change) throws SettingsStoreException;
+    Settings update(ProfileKey key, SettingsChange change) throws SettingsStoreException;
 }

@@ -28,6 +28,38 @@ class LaunchOptionsTest {
         assertEquals("postgres", options.databaseUser());
         assertNull(options.databasePassword());
         assertTrue(options.databaseConfig().isPresent());
+        assertTrue(options.apiUri().isEmpty());
+        assertFalse(options.apiDisabled());
+    }
+
+    @Test
+    void parseApiUrlAndEnvironment() {
+        LaunchOptions cli = LaunchOptions.parse(
+                new String[]{"--api", "https://irc.example.org/api/"}, Map.of());
+        assertEquals(Optional.of("https://irc.example.org/api/"),
+                cli.apiUri().map(Object::toString));
+        assertTrue(cli.databaseConfig().isEmpty());
+
+        LaunchOptions env = LaunchOptions.parse(new String[0],
+                Map.of("IRC_API_URL", "http://127.0.0.1:8080"));
+        assertEquals(Optional.of("http://127.0.0.1:8080"),
+                env.apiUri().map(Object::toString));
+    }
+
+    @Test
+    void apiAndDatabaseFlagsAreMutuallyExclusive() {
+        assertThrows(IllegalArgumentException.class, () -> LaunchOptions.parse(
+                new String[]{"--api", "https://irc.example.org", "--db-user", "app"}, Map.of()));
+        assertThrows(IllegalArgumentException.class, () -> LaunchOptions.parse(
+                new String[]{"--no-api"}, Map.of("IRC_API_URL", "https://irc.example.org")));
+    }
+
+    @Test
+    void rejectsInvalidApiUrl() {
+        assertThrows(IllegalArgumentException.class,
+                () -> LaunchOptions.parse(new String[]{"--api", "ftp://example.org"}, Map.of()));
+        assertThrows(IllegalArgumentException.class,
+                () -> LaunchOptions.parse(new String[]{"--api", "https://example.org/?x=1"}, Map.of()));
     }
 
     @Test
@@ -251,6 +283,7 @@ class LaunchOptionsTest {
         assertTrue(help.contains("--host"));
         assertTrue(help.contains("--port"));
         assertTrue(help.contains("--db-password"));
+        assertTrue(help.contains("--api"));
         assertFalse(help.contains("super-secret"));
     }
 

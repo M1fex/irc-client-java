@@ -1,5 +1,7 @@
 package ua.kpi.coursework.irc;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
@@ -24,6 +26,8 @@ public record LaunchOptions(
         String databaseUser,
         String databasePassword,
         boolean databaseDisabled,
+        String apiUrl,
+        boolean apiDisabled,
         boolean help) {
 
     public static final String DEFAULT_PROFILE = "default";
@@ -58,6 +62,8 @@ public record LaunchOptions(
         String parsedDbUser = null;
         String parsedDbPassword = null;
         boolean noDb = false;
+        String parsedApi = null;
+        boolean noApi = false;
         boolean helpFlag = false;
 
         Deque<String> tokens = new ArrayDeque<>(List.of(args));
@@ -92,6 +98,11 @@ public record LaunchOptions(
                     noValue(name, inline);
                     noDb = true;
                 }
+                case "--api" -> parsedApi = parseApiUrl(name, value(name, inline, tokens));
+                case "--no-api" -> {
+                    noValue(name, inline);
+                    noApi = true;
+                }
                 default -> {
                     if (token.startsWith("-")) {
                         throw new IllegalArgumentException("Невідомий параметр: " + name + ". Див. --help.");
@@ -108,6 +119,17 @@ public record LaunchOptions(
         if (noDb && (parsedDb != null || parsedDbHost != null || parsedDbPort != null
                 || parsedDbUser != null || parsedDbPassword != null || parsedProfile != null)) {
             throw new IllegalArgumentException("--no-db не можна поєднувати з параметрами бази даних.");
+        }
+        if (noApi && parsedApi != null) {
+            throw new IllegalArgumentException("--api і --no-api взаємовиключні.");
+        }
+        if (noApi && envApi(environment) != null) {
+            throw new IllegalArgumentException("--no-api не можна поєднувати з IRC_API_URL.");
+        }
+        String effectiveApi = parsedApi != null ? parsedApi : envApi(environment);
+        if (effectiveApi != null && (parsedDb != null || parsedDbHost != null || parsedDbPort != null
+                || parsedDbUser != null || parsedDbPassword != null || noDb)) {
+            throw new IllegalArgumentException("--api не можна поєднувати з параметрами бази даних.");
         }
 
         String effectiveDbUrl = resolveDbUrl(parsedDb, parsedDbHost, parsedDbPort, environment);
@@ -126,6 +148,8 @@ public record LaunchOptions(
                 effectiveDbUser,
                 effectiveDbPassword,
                 noDb,
+                effectiveApi,
+                noApi,
                 helpFlag);
     }
 
@@ -141,41 +165,54 @@ public record LaunchOptions(
                 realname != null ? realname : stored.realname());
     }
 
+    /** @return параметри підключення до локальної PostgreSQL, якщо API не вибрано */
     public Optional<DatabaseConfig> databaseConfig() {
-        if (databaseDisabled || help) {
+        if (databaseDisabled || help || apiUrl != null) {
             return Optional.empty();
         }
-        return Optional.of(new DatabaseConfig(databaseUrl, databaseUser, databasePassword, profile));
+        return Optional.of(new DatabaseConfig(databaseUrl, databaseUser, databasePassword));
+    }
+
+    /** @return базова адреса HTTPS API налаштувань, якщо він увімкнений */
+    public Optional<URI> apiUri() {
+        if (apiDisabled || help || apiUrl == null) {
+            return Optional.empty();
+        }
+        return Optional.of(URI.create(apiUrl));
     }
 
     public static String usage() {
         return """
                 IRC-клієнт (курсова робота, Java 21)
-                
+
                 Використання:
                   java -jar irc-client.jar [параметри]
-                
+
                 Параметри сервера (перекривають збережені в БД):
                   --host <адреса>          IRC-сервер              (типово: 127.0.0.1)
                   --port <1..65535>        порт IRC-сервера        (типово: 6663)
                   --nick <псевдонім>       псевдонім              (типово: student)
-                
+
                 Поля USER:
                   --user <ім'я>            ім'я користувача       (типово: student)
                   --realname <текст>       реальне ім'я           (типово: IRC coursework)
-                
-                База даних (PostgreSQL):
+
+                Збережені профілі через HTTPS API:
+                  --api <url>              базова адреса API      (наприклад, https://irc.example.org/api/)
+                  --no-api                 не використовувати API
+                  --profile <назва>        локальний власник профілю (типово: default)
+
+                Локальна база даних (PostgreSQL, для розробки):
                   --db <jdbc-url>          повний JDBC URL        (типово: jdbc:postgresql://localhost:5432/irc)
                   --db-host <хост>         хост БД               (типово: localhost)
                   --db-port <порт>         порт БД               (типово: 5432)
                   --db-user <користувач>   користувач БД          (типово: postgres)
                   --db-password <пароль>   пароль БД              (типово: без пароля)
-                  --profile <назва>        профіль налаштувань    (типово: default)
                   --no-db                  не використовувати БД (налаштування не зберігаються)
-                
+
                 Змінні середовища (застосовуються, якщо прапорець не заданий):
-                  IRC_DB_URL, IRC_DB_USER, IRC_DB_PASSWORD
-                
+                  IRC_API_URL, IRC_DB_URL, IRC_DB_USER, IRC_DB_PASSWORD
+
                 Інше:
                   -h, --help               показати цю довідку
                 """;
@@ -194,6 +231,8 @@ public record LaunchOptions(
                 + ", databaseUser=" + databaseUser
                 + ", databasePassword=" + (databasePassword != null ? "***" : "null")
                 + ", databaseDisabled=" + databaseDisabled
+                + ", apiUrl=" + apiUrl
+                + ", apiDisabled=" + apiDisabled
                 + ", help=" + help
                 + "]";
     }
@@ -299,6 +338,30 @@ public record LaunchOptions(
                     name + ": очікується JDBC URL (jdbc:postgresql://…), отримано \"" + raw + "\"");
         }
         return raw;
+    }
+
+    private static String parseApiUrl(String name, String raw) {
+        try {
+            URI uri = new URI(raw);
+            String scheme = uri.getScheme();
+            if (scheme == null
+                    || (!scheme.equalsIgnoreCase("https") && !scheme.equalsIgnoreCase("http"))
+                    || uri.getHost() == null
+                    || uri.getQuery() != null
+                    || uri.getFragment() != null) {
+                throw new IllegalArgumentException(
+                        name + ": очікується http(s) URL без query/fragment, отримано \"" + raw + "\"");
+            }
+            return uri.toString();
+        } catch (URISyntaxException e) {
+            throw new IllegalArgumentException(
+                    name + ": некоректний URL \"" + raw + "\"", e);
+        }
+    }
+
+    private static String envApi(Map<String, String> env) {
+        String value = env.get("IRC_API_URL");
+        return value == null || value.isBlank() ? null : parseApiUrl("IRC_API_URL", value);
     }
 
     private static String resolveDbUrl(String db, String dbHost, Integer dbPort, Map<String, String> env) {

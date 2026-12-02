@@ -9,27 +9,20 @@ class DatabaseConfigTest {
     @Test
     void rejectsBlankUrl() {
         assertThrows(IllegalArgumentException.class,
-                () -> new DatabaseConfig(" ", "postgres", "secret", "default"));
+                () -> new DatabaseConfig(" ", "postgres", "secret"));
     }
 
     @Test
     void rejectsBlankUser() {
         assertThrows(IllegalArgumentException.class,
-                () -> new DatabaseConfig("jdbc:postgresql://localhost/irc", "", "secret", "default"));
-    }
-
-    @Test
-    void rejectsBlankProfile() {
-        assertThrows(IllegalArgumentException.class,
-                () -> new DatabaseConfig("jdbc:postgresql://localhost/irc", "postgres", "secret", null));
+                () -> new DatabaseConfig("jdbc:postgresql://localhost/irc", "", "secret"));
     }
 
     @Test
     void toStringMasksPassword() {
         String text = new DatabaseConfig(
-                "jdbc:postgresql://localhost/irc", "postgres", "supersecret", "alice").toString();
+                "jdbc:postgresql://localhost/irc", "postgres", "supersecret").toString();
         assertFalse(text.contains("supersecret"), text);
         assertTrue(text.contains("***"), text);
-        assertTrue(text.contains("alice"), text);
     }
 }
