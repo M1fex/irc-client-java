@@ -2,6 +2,7 @@ package ua.kpi.coursework.irc.client;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -32,11 +33,29 @@ public class IrcClient {
     });
 
     public IrcClient() {
-        this(3000L);
+        this(Settings.defaults(), 3000L);
     }
 
     IrcClient(long infoTimeoutMillis) {
+        this(Settings.defaults(), infoTimeoutMillis);
+    }
+
+    public IrcClient(Settings settings) {
+        this(settings, 3000L);
+    }
+
+    IrcClient(Settings settings, long infoTimeoutMillis) {
+        this.settings = Objects.requireNonNull(settings, "settings");
         this.infoTimeoutMillis = infoTimeoutMillis;
+    }
+
+    /** Замінює активні налаштування, наприклад після завантаження профілю або зміни прапорців запуску. */
+    public void applySettings(Settings settings) {
+        this.settings = Objects.requireNonNull(settings, "settings");
+    }
+
+    public Settings settings() {
+        return settings;
     }
 
     public void setServer(String host, int port) {
@@ -62,18 +81,20 @@ public class IrcClient {
     public void connect() throws IOException {
         registered = false;
         registeredNickname = null;
+
+        Settings current = settings;
         byte[] nicknameMessage = new IrcMessageBuilder("NICK")
-                .parameter(settings.nickname())
+                .parameter(current.nickname())
                 .build();
         byte[] userMessage = new IrcMessageBuilder("USER")
-                .parameter("student")
+                .parameter(current.username())
                 .parameter("0")
                 .parameter("*")
-                .trailing("IRC coursework")
+                .trailing(current.realname())
                 .build();
 
         ConnectionManager connectionManager = ConnectionManager.getInstance();
-        connectionManager.connect(settings.host(), settings.port());
+        connectionManager.connect(current.host(), current.port());
         try {
             connectionManager.send(nicknameMessage);
             connectionManager.send(userMessage);
@@ -290,7 +311,7 @@ public class IrcClient {
         if (message.command().equals("NICK") && isOwnEvent(message) && !message.params().isEmpty()) {
             String nickname = message.params().get(0);
             if (!nickname.isBlank() && nickname.chars().noneMatch(Character::isWhitespace)) {
-                settings = new Settings(settings.host(), settings.port(), nickname);
+                settings = settings.withNickname(nickname);
                 registeredNickname = nickname;
                 MessageOutput currentOutput = output;
                 if (currentOutput != null) {

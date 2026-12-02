@@ -12,6 +12,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
+import ua.kpi.coursework.irc.settings.Settings;
 import ua.kpi.coursework.irc.transport.ConnectionManager;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -22,6 +23,59 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IrcClientTest {
+    @Test
+    void registersWithNicknameAndUserFieldsFromSettings() throws IOException {
+        ConnectionManager.getInstance().disconnect();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(new Settings(
+                    "127.0.0.1", server.getLocalPort(), "alice", "alice_u", "Alice Wonderland"));
+
+            try {
+                client.connect();
+                try (Socket accepted = server.accept()) {
+                    accepted.setSoTimeout(2000);
+                    BufferedReader serverInput = serverInput(accepted);
+                    assertEquals("NICK alice", serverInput.readLine());
+                    assertEquals("USER alice_u 0 * :Alice Wonderland", serverInput.readLine());
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
+    @Test
+    void confirmedNicknameChangeKeepsUsernameAndRealname() throws IOException {
+        ConnectionManager.getInstance().disconnect();
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            IrcClient client = new IrcClient(new Settings(
+                    "127.0.0.1", server.getLocalPort(), "alice", "alice_u", "Alice Wonderland"));
+
+            try {
+                client.connect();
+                try (Socket accepted = server.accept()) {
+                    accepted.setSoTimeout(2000);
+                    BufferedReader serverInput = serverInput(accepted);
+                    assertEquals("NICK alice", serverInput.readLine());
+                    assertEquals("USER alice_u 0 * :Alice Wonderland", serverInput.readLine());
+
+                    sendServerReplies(accepted, ":server 001 alice :Welcome\r\n");
+                    client.readServerMessage();
+                    sendServerReplies(accepted, ":alice!~alice@127.0.0.1 NICK :alice2\r\n");
+                    client.readServerMessage();
+
+                    assertEquals("alice2", client.settings().nickname());
+                    assertEquals("alice_u", client.settings().username());
+                    assertEquals("Alice Wonderland", client.settings().realname());
+                }
+            } finally {
+                client.disconnect();
+            }
+        }
+    }
+
     @Test
     void joinsCourseworkChannelAfterRegistration() throws IOException {
         ConnectionManager.getInstance().disconnect();
