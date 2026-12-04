@@ -1,16 +1,26 @@
 package ua.kpi.coursework.irc.client;
 
 import java.io.IOException;
+import java.time.Duration;
+import java.util.function.Consumer;
 
+import ua.kpi.coursework.irc.settings.Settings;
+import ua.kpi.coursework.irc.settings.SettingsChange;
 import ua.kpi.coursework.irc.ui.MessageOutput;
 
 public class ConsoleCommandHandler {
     private final IrcClient client;
     private final MessageOutput output;
+    private final SettingsSaver settingsSaver;
 
     public ConsoleCommandHandler(IrcClient client, MessageOutput output) {
+        this(client, output, null);
+    }
+
+    public ConsoleCommandHandler(IrcClient client, MessageOutput output, SettingsSaver settingsSaver) {
         this.client = client;
         this.output = output;
+        this.settingsSaver = settingsSaver;
     }
 
     public boolean handle(String command){
@@ -23,7 +33,9 @@ public class ConsoleCommandHandler {
                 output.writeLine("/help - список команд");
                 output.writeLine("/server <хост> <порт> - зміна параметрів сервера");
                 output.writeLine("/nick <нік> - зміна псевдоніма");
+                output.writeLine("/user <ім’я> <опис> - зміна даних користувача");
                 output.writeLine("/connect - підключення до сервера");
+                output.writeLine("/disconnect - закриття з’єднання без виходу");
                 output.writeLine("/join <канал> - приєднання до каналу");
                 output.writeLine("/part <канал> - вихід із каналу");
                 output.writeLine("/channels - список каналів");
@@ -41,9 +53,27 @@ public class ConsoleCommandHandler {
 
                     String host = serverArguments[0];
                     int port = Integer.parseInt(serverArguments[1]);
-                    client.setServer(host, port);
+                    if (client.isConnected()) {
+                        output.writeLine("Спочатку виконайте /disconnect.");
+                        return true;
+                    }
 
-                    output.writeLine("Налаштування сервера оновлено.");
+                    if (settingsSaver == null) {
+                        client.setServer(host, port);
+                        output.writeLine("Налаштування сервера оновлено.");
+                        return true;
+                    }
+
+                    SettingsSaver.Selection selection = settingsSaver.selectServer(
+                            host, port, SettingsSaver.DEFAULT_SELECTION_TIMEOUT);
+                    client.applySettings(selection.settings());
+                    output.writeLine("Сервер вибрано: " + host + ":" + port + ".");
+                    output.writeLine(selection.profileFound()
+                            ? "Профіль сервера завантажено."
+                            : "Профіль для цього сервера не знайдено, використано початкові значення.");
+                    if (selection.warning() != null && !selection.warning().isBlank()) {
+                        output.writeLine("Увага: " + selection.warning());
+                    }
                 } catch (IllegalArgumentException e) {
                     output.writeLine("Некоректні параметри сервера. Використання: /server <хост> <порт від 1 до 65535>.");
                 }
@@ -56,7 +86,7 @@ public class ConsoleCommandHandler {
                         output.writeLine("Запит на зміну ніку надіслано.");
                     } else {
                         client.setNickname(arguments);
-                        output.writeLine("Нік оновлено.");
+                        persist(SettingsChange.nickname(arguments), "Нік збережено.", "Нік оновлено.");
                     }
                 } catch (IllegalArgumentException e) {
                     output.writeLine("Некоректний нік. Використання: /nick <нік без пробілів>.");
@@ -67,12 +97,39 @@ public class ConsoleCommandHandler {
                 }
                 return true;
             }
+            case "/user" -> {
+                String[] userArguments = arguments.strip().split("\\s+", 2);
+                if (userArguments.length != 2
+                        || userArguments[0].isBlank()
+                        || userArguments[1].isBlank()) {
+                    output.writeLine("Використання: /user <ім’я без пробілів> <опис>");
+                    return true;
+                }
+
+                String username = userArguments[0];
+                String realname = userArguments[1].strip();
+                try {
+                    client.setUser(username, realname);
+                } catch (IllegalArgumentException e) {
+                    output.writeLine("Некоректні дані користувача. "
+                            + "Використання: /user <ім’я без пробілів> <опис>");
+                    return true;
+                }
+
+                String note = client.isRegistered()
+                        ? " Нові дані застосуються після наступного /connect."
+                        : "";
+                persist(SettingsChange.user(username, realname),
+                        "Дані користувача збережено." + note,
+                        "Дані користувача оновлено." + note);
+                return true;
+            }
             case "/join" -> {
                 try {
                     client.joinChannel(arguments.strip());
                     output.writeLine("Запит на приєднання до #coursework надіслано.");
                 } catch (IllegalArgumentException e) {
-                    output.writeLine("Використання: /join #coursework");
+                    output.writeLine("Використання: /join #канал");
                 } catch (IllegalStateException e) {
                     output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
                 } catch (IOException e) {
@@ -85,7 +142,7 @@ public class ConsoleCommandHandler {
                     client.partChannel(arguments.strip());
                     output.writeLine("Запит на вихід із #coursework надіслано.");
                 } catch (IllegalArgumentException e) {
-                    output.writeLine("Використання: /part #coursework");
+                    output.writeLine("Використання: /part #канал");
                 } catch (IllegalStateException e) {
                     output.writeLine("Спочатку виконайте /connect і дочекайтеся підтвердження реєстрації.");
                 } catch (IOException e) {
@@ -124,18 +181,40 @@ public class ConsoleCommandHandler {
                 return true;
             }
             case "/quit" -> {
+                if (settingsSaver != null) {
+                    settingsSaver.awaitIdle(Duration.ofSeconds(20));
+                }
                 output.writeLine("Роботу завершено.");
                 return false;
             }
             case "/connect" -> {
                 try {
                     client.connect();
+                    if (settingsSaver != null) {
+                        settingsSaver.beginSession();
+                    }
                     client.startReading(output);
                     output.writeLine("TCP-з’єднання встановлено.");
                 } catch (IllegalStateException e) {
                     output.writeLine("З’єднання вже відкрите.");
                 } catch (IOException e) {
                     output.writeLine("Не вдалося підключитися до сервера.");
+                }
+                return true;
+            }
+            case "/disconnect" -> {
+                if (!client.isConnected()) {
+                    output.writeLine("З’єднання не відкрито.");
+                    return true;
+                }
+                try {
+                    client.disconnect();
+                    if (settingsSaver != null) {
+                        settingsSaver.endSession();
+                    }
+                    output.writeLine("З’єднання закрито.");
+                } catch (IOException e) {
+                    output.writeLine("Не вдалося закрити з’єднання.");
                 }
                 return true;
             }
@@ -160,6 +239,19 @@ public class ConsoleCommandHandler {
                 output.writeLine("Невідома команда.");
                 return true;
             }
+        }
+    }
+
+    private void persist(SettingsChange change, String savedMessage, String withoutStoreMessage) {
+        persist(change, savedMessage, withoutStoreMessage, null);
+    }
+
+    private void persist(SettingsChange change, String savedMessage, String withoutStoreMessage,
+                         Consumer<Settings> onSaved) {
+        if (settingsSaver == null) {
+            output.writeLine(withoutStoreMessage);
+        } else {
+            settingsSaver.save(change, savedMessage, onSaved);
         }
     }
 }
